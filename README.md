@@ -1,4 +1,4 @@
-# 📚 Shiksha Notification Microservice
+# 📚 Aurora Notification Microservice
 
 The Notification Service is designed to efficiently deliver notifications to end users. It supports multiple notification types including SMS, PUSH, and email, ensuring that users are informed promptly and through their preferred communication channel. This service is essential for keeping users engaged and informed about various events and activities within an application or system. To send notifications, we first create NotificationAction and NotificationActionTemplate to store notification actions and their template configuration respectively. These maintain details such as title, status, key, types of notification with its configuration [subject,body], created and updated timestamps, and more. Once these are set up, the system can handle notification requests, determine the appropriate adapter to use, log the results, and provide a unified response to the client.
 
@@ -14,7 +14,7 @@ The Notification Service is designed to efficiently deliver notifications to end
 ## 📦 Installation
 
 ### **Prerequisites**
-- **Node.js** v18 or higher (the Docker image uses Node 22) and npm
+- **Node.js** 22 (the version the Docker image uses) and npm. Newer versions such as Node 26 fail at startup.
 - **PostgreSQL** v12 or higher, with these **manual prerequisites** (a DBA or developer does them; `db:setup` never creates databases or users):
   - an **existing, empty database** for this service;
   - a PostgreSQL user that can connect to it and create tables, sequences, indexes and other objects in it.
@@ -23,6 +23,7 @@ The Notification Service is designed to efficiently deliver notifications to end
   - `pg_restore` for a custom, tar or directory dump.
 
   Use a client version **equal to or newer than the PostgreSQL version that produced the dump**. Install them with `sudo apt install postgresql-client` (Debian/Ubuntu), `brew install libpq` (macOS) or the PostgreSQL installer (Windows). Check with `psql --version` / `pg_restore --version`.
+- **RabbitMQ** (required: the service does not start without it; see "Run RabbitMQ locally" below)
 
 ### **First-time setup**
 ```bash
@@ -31,17 +32,23 @@ git clone https://github.com/tekdi/aurora-notification-microservice.git
 cd aurora-notification-microservice
 
 # Install dependencies
-npm install
+npm install --force
 
 # Create your environment file, then set the POSTGRES_* values (and the others you need)
 cp .env.example .env
 
 # Initialize the database (one time only)
+# Until the product dump is committed in database/init/, run this instead: npm run migration:run
 npm run db:setup
 
 # Start the service
 npm run start:dev
+
+# In another terminal, once the service is up: add the Aurora notification templates
+./scripts/seed-aurora-templates.sh http://localhost:4000
 ```
+
+The template script adds the messages the user service and frontend send (OTP, password reset, and learner and facilitator account created). Without them, those messages fail with "template not found". Edit the texts in the script before running it if you need different wording.
 
 ### **Subsequent starts**
 ```bash
@@ -212,7 +219,7 @@ RABBITMQ_URL=amqp://localhost:5672
 
 
 # Application
-PORT=3000
+# The service always listens on port 4000 (set in src/main.ts; PORT is not read)
 NODE_ENV=development
 ```
 
