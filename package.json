@@ -22,7 +22,9 @@
     "migration:create": "typeorm-ts-node-commonjs migration:create src/migrations/Migration",
     "migration:generate": "typeorm-ts-node-commonjs migration:generate -d ./data-source.ts src/migrations/AutoMigration",
     "migration:run": "typeorm-ts-node-commonjs migration:run -d ./data-source.ts",
-    "migration:revert": "typeorm-ts-node-commonjs migration:revert -d ./data-source.ts"
+    "migration:revert": "typeorm-ts-node-commonjs migration:revert -d ./data-source.ts",
+    "db:setup": "ts-node --transpile-only database/setup/cli.ts",
+    "test:db-setup": "jest database/setup"
   },
   "dependencies": {
     "@golevelup/nestjs-rabbitmq": "^5.3.0",
@@ -83,6 +85,10 @@
       "ts"
     ],
     "rootDir": "src",
+    "roots": [
+      "<rootDir>",
+      "<rootDir>/../database"
+    ],
     "testRegex": ".*\\.spec\\.ts$",
     "transform": {
       "^.+\\.(t|j)s$": "ts-jest"
