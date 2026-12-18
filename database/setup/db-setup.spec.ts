@@ -17,6 +17,11 @@ import {
   validateEnv,
 } from './db-setup';
 import { buildRestoreCommand, conninfoDbname, restoreEnv } from './restore';
+import {
+  formatRetainedDatabasesReport,
+  manualDropStatement,
+  quotePgIdentifier,
+} from './testing/retained-databases';
 
 // ---------------------------------------------------------------------------
 // In-memory fake of the parts of PostgreSQL db:setup relies on.
@@ -552,5 +557,65 @@ describe('restore command', () => {
   it('quotes database names for libpq', () => {
     expect(conninfoDbname('notification')).toBe("dbname='notification'");
     expect(conninfoDbname("o'brien\\db")).toBe("dbname='o\\'brien\\\\db'");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Safety guards
+// ---------------------------------------------------------------------------
+
+/** Removes // and /* *\/ comments so documentation can mention what code must not do. */
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+}
+
+describe('no destructive operations in db:setup production code', () => {
+  const productionFiles = ['db-setup.ts', 'restore.ts', 'cli.ts'].map((f) => path.join(__dirname, f));
+
+  it.each(productionFiles)('%s contains no destructive SQL or restore options', (file) => {
+    const code = stripComments(fs.readFileSync(file, 'utf8'));
+    expect(code).not.toMatch(/\b(DROP|TRUNCATE|ALTER|INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|CREATE\s+(TABLE|DATABASE|SCHEMA))\b/i);
+    expect(code).not.toMatch(/--clean|--create|--if-exists|synchronize\s*:\s*true|runMigrations|migrationsRun/);
+  });
+});
+
+describe('integration-test database retention', () => {
+  it('no test code executes DROP DATABASE', () => {
+    const dir = __dirname;
+    const files = [
+      ...fs.readdirSync(dir).filter((f) => f.endsWith('.ts')).map((f) => path.join(dir, f)),
+      ...fs.readdirSync(path.join(dir, 'testing')).map((f) => path.join(dir, 'testing', f)),
+    ];
+    for (const file of files) {
+      const code = stripComments(fs.readFileSync(file, 'utf8'));
+      // Any query/exec call whose argument mentions DROP is forbidden.
+      expect({ file, hit: /(query|exec\w*)\s*\(\s*[`'"][^`'"]*\bDROP\b/i.test(code) }).toEqual({ file, hit: false });
+    }
+  });
+
+  it('quotes identifiers safely', () => {
+    expect(quotePgIdentifier('db_setup_it_ab12cd34')).toBe('"db_setup_it_ab12cd34"');
+    expect(quotePgIdentifier('we"ird; DROP DATABASE prod; --')).toBe('"we""ird; DROP DATABASE prod; --"');
+    expect(() => quotePgIdentifier('')).toThrow();
+    expect(() => quotePgIdentifier('a\0b')).toThrow();
+    expect(manualDropStatement('db_setup_it_ab12cd34')).toBe('DROP DATABASE "db_setup_it_ab12cd34" WITH (FORCE);');
+  });
+
+  it('lists exactly the tracked databases with one manual command each', () => {
+    const report = formatRetainedDatabasesReport(
+      ['db_setup_it_00000001', 'db_setup_it_00000002', 'db_setup_it_00000001'],
+      'localhost:55432',
+    );
+    expect(report).toContain('RETAINED 2 temporary database(s)');
+    expect(report).toContain('on localhost:55432');
+    expect(report).toContain('NEVER run these commands against a production database.');
+    expect(report.match(/^ {2}- /gm)).toHaveLength(2);
+    expect(report.match(/DROP DATABASE/g)).toHaveLength(2);
+    expect(report).toContain('  DROP DATABASE "db_setup_it_00000001" WITH (FORCE);');
+    expect(report).toContain('  DROP DATABASE "db_setup_it_00000002" WITH (FORCE);');
+  });
+
+  it('prints nothing when no database was created', () => {
+    expect(formatRetainedDatabasesReport([], 'localhost:5432')).toBe('');
   });
 });

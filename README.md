@@ -15,9 +15,9 @@ The Notification Service is designed to efficiently deliver notifications to end
 
 ### **Prerequisites**
 - **Node.js** v18 or higher (the Docker image uses Node 22) and npm
-- **PostgreSQL** v12 or higher, with:
-  - an **existing, empty database** for this service (`db:setup` never creates databases or users);
-  - a user that can connect to it and create tables, sequences, indexes and other objects in it.
+- **PostgreSQL** v12 or higher, with these **manual prerequisites** (a DBA or developer does them; `db:setup` never creates databases or users):
+  - an **existing, empty database** for this service;
+  - a PostgreSQL user that can connect to it and create tables, sequences, indexes and other objects in it.
 - **PostgreSQL client tools** on your `PATH`, used only by `npm run db:setup`:
   - `psql` for a plain SQL dump,
   - `pg_restore` for a custom, tar or directory dump.
@@ -51,7 +51,9 @@ You do **not** need to run `npm run db:setup` again. Running it again is safe: i
 
 ## 🗄️ Database setup (`npm run db:setup`)
 
-`db:setup` initializes an **empty** PostgreSQL database from the product database dump (schema + default records). It is a separate, explicit command: the application never imports the dump, runs migrations or synchronizes the schema on startup.
+`db:setup` initializes an **empty** PostgreSQL database from the product database dump (schema + default records). It is meant for **first-time initialization only**. It is a separate, explicit command: the application never imports the dump, runs migrations or synchronizes the schema on startup (`synchronize` stays `false`).
+
+> **Safety rule:** `db:setup` may create state in an empty database, but it never modifies or destroys existing state. It never drops, truncates, alters, repairs, re-creates, migrates or seeds an existing database. The only statements it sends, apart from the restore itself, are read-only catalog queries and advisory-lock calls.
 
 It uses the same connection settings as the application and TypeORM (`POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DATABASE`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, read through `data-source.ts`).
 
@@ -78,7 +80,9 @@ Skipping initialization to protect existing data.
 No database changes have been made.
 ```
 
-This also applies when the database is only partially initialized, is missing some tables, has a different or older schema, or contains only the `migrations` table. In all of these cases `db:setup` does not import the dump, create or alter tables, run migrations or seeds, insert, update or delete records, or drop or truncate anything. Fix such databases manually or through migrations.
+This also applies when the database is only partially initialized, is missing some tables, has a different or older schema, contains unexpected tables, or contains only the `migrations` table. In all of these cases `db:setup` does not import the dump, create or alter tables, run migrations or seeds, insert, update or delete records, or drop or truncate anything.
+
+**Partially initialized or outdated databases need manual DBA intervention.** A DBA decides how to bring them up to date (for example with reviewed TypeORM migrations) or whether to start again with a new empty database. `db:setup` will not attempt it.
 
 These are not counted as application tables: PostgreSQL system schemas (`pg_catalog`, `information_schema`, `pg_toast*`, `pg_temp_*`) and tables owned by extensions (for example PostGIS `spatial_ref_sys`).
 
@@ -170,12 +174,25 @@ When a release adds migrations, regenerate the dump (with the new `migrations` r
 ```bash
 npm run test:db-setup          # unit tests (no database needed)
 
-# Optional integration tests against a THROWAWAY PostgreSQL. They create and drop
-# only their own db_setup_it_* databases. Never point them at a shared server.
+# Optional integration tests against a THROWAWAY PostgreSQL. Never point them at a shared server.
 docker run --rm -d --name db-setup-it -e POSTGRES_PASSWORD=it -p 127.0.0.1:55432:5432 postgres:16-alpine
 DB_SETUP_IT_ADMIN_URL=postgres://postgres:it@127.0.0.1:55432/postgres npm run test:db-setup
-docker rm -f db-setup-it
 ```
+
+**The integration tests retain their temporary databases.** Each test creates its own database named `db_setup_it_<8 hex characters>`, and the tests **never delete any database automatically**, whether they pass or fail. At the end of the run they print a warning listing every database created by that run, with a ready-made statement for each:
+
+```text
+WARNING: db:setup integration tests RETAINED 11 temporary database(s)
+on 127.0.0.1:55432. They were NOT deleted automatically.
+
+Retained databases:
+  - db_setup_it_68f9048c
+  ...
+  DROP DATABASE "db_setup_it_68f9048c" WITH (FORCE);
+  ...
+```
+
+Deleting them is a deliberate manual decision. Review the list, check that you are connected to the same **test** server, and only then run the statements yourself, for example with `psql`. `WITH (FORCE)` needs PostgreSQL 13 or later; on older servers, close any connections and omit it. **Never run the displayed cleanup commands against a production database.** For a throwaway container, removing the container (`docker rm -f db-setup-it`) also discards its databases.
 
 ## ⚙️ Configuration
 

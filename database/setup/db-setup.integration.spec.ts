@@ -3,58 +3,80 @@
  *
  * Skipped unless DB_SETUP_IT_ADMIN_URL is set, e.g. for a throwaway container:
  *
- *   docker run --rm -d --name db-setup-it -e POSTGRES_PASSWORD=it -p 55432:5432 postgres:16-alpine
- *   DB_SETUP_IT_ADMIN_URL=postgres://postgres:it@localhost:55432/postgres npm run test:db-setup
- *   docker rm -f db-setup-it
+ *   docker run --rm -d --name db-setup-it -e POSTGRES_PASSWORD=it -p 127.0.0.1:55432:5432 postgres:16-alpine
+ *   DB_SETUP_IT_ADMIN_URL=postgres://postgres:it@127.0.0.1:55432/postgres npm run test:db-setup
  *
- * Each test creates its own database named db_setup_it_<random> and drops
- * only that database afterwards. Never point this at a shared server.
- * Requires psql and pg_restore/pg_dump on PATH.
+ * Each test creates its own database named db_setup_it_<8 hex chars>.
+ * These databases are NEVER deleted automatically, not even when tests pass:
+ * at the end of the run the retained names and the matching DROP DATABASE
+ * statements are printed, to be reviewed and run manually. Never point these
+ * tests at a shared or production server.
+ *
+ * Requires psql, pg_restore and pg_dump on PATH.
  */
 import { execFileSync } from 'child_process';
+import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Client } from 'pg';
 import { DbConnectionConfig, DbSetupDeps, DbSetupOptions, DumpInfo, runDbSetup } from './db-setup';
 import { isCommandAvailable, restoreEnv, runRestore } from './restore';
+import { formatRetainedDatabasesReport, quotePgIdentifier as q } from './testing/retained-databases';
 
 const ADMIN_URL = process.env.DB_SETUP_IT_ADMIN_URL;
 const describeIt = ADMIN_URL ? describe : describe.skip;
+const TEST_DB_PATTERN = /^db_setup_it_[0-9a-f]{8}$/;
 
 jest.setTimeout(60000);
 
 describeIt('db:setup against real PostgreSQL', () => {
-  let admin: Client;
-  let tmp: string;
+  let admin: Client | undefined;
+  let adminConnected = false;
+  let tmp: string | undefined;
+  /** Every database created by THIS run, and nothing else. Never dropped. */
   const created: string[] = [];
 
   beforeAll(async () => {
-    admin = new Client({ connectionString: ADMIN_URL });
-    await admin.connect();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'db-setup-it-'));
+    admin = new Client({ connectionString: ADMIN_URL, application_name: 'db-setup-it-admin' });
+    await admin.connect();
+    adminConnected = true;
   });
 
+  // Runs whether tests passed or failed. Each step runs even if the previous
+  // one throws. There is deliberately no DROP DATABASE here.
   afterAll(async () => {
-    for (const db of created) {
-      await admin.query(`DROP DATABASE IF EXISTS "${db}" WITH (FORCE)`);
+    try {
+      const url = new URL(ADMIN_URL);
+      const report = formatRetainedDatabasesReport(created, `${url.hostname}:${url.port || 5432}`);
+      if (report) process.stderr.write(report);
+    } finally {
+      try {
+        if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+      } finally {
+        if (admin && adminConnected) await admin.end();
+      }
     }
-    await admin.end();
-    fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  async function freshDatabase(): Promise<DbConnectionConfig> {
-    const name = `db_setup_it_${Math.random().toString(36).slice(2, 10)}`;
-    await admin.query(`CREATE DATABASE "${name}"`);
-    created.push(name);
+  function connectionFor(database: string): DbConnectionConfig {
     const url = new URL(ADMIN_URL);
     return {
       host: url.hostname,
       port: Number(url.port || 5432),
-      database: name,
+      database,
       user: decodeURIComponent(url.username),
       password: decodeURIComponent(url.password),
     };
+  }
+
+  async function freshDatabase(): Promise<DbConnectionConfig> {
+    const name = `db_setup_it_${randomBytes(4).toString('hex')}`;
+    if (!TEST_DB_PATTERN.test(name)) throw new Error(`Refusing unexpected test database name ${name}`);
+    await admin.query(`CREATE DATABASE ${q(name)}`);
+    created.push(name); // tracked only once it really exists
+    return connectionFor(name);
   }
 
   async function sql<T = any>(conn: DbConnectionConfig, text: string): Promise<T[]> {
@@ -101,14 +123,40 @@ describeIt('db:setup against real PostgreSQL', () => {
   `;
 
   const relations = (conn: DbConnectionConfig) =>
-    sql(conn, `SELECT table_schema, table_name FROM information_schema.tables
-               WHERE table_schema NOT IN ('pg_catalog','information_schema') ORDER BY 1, 2`);
+    sql<{ table_schema: string; table_name: string }>(
+      conn,
+      `SELECT table_schema, table_name FROM information_schema.tables
+       WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2`,
+    );
+
+  /** Tables, column definitions and every row: anything db:setup could change. */
+  async function snapshot(conn: DbConnectionConfig): Promise<string> {
+    const rels = await relations(conn);
+    const columns = await sql(
+      conn,
+      `SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2, ordinal_position`,
+    );
+    const rows: Record<string, unknown> = {};
+    for (const r of rels) {
+      const [{ data }] = await sql(
+        conn,
+        `SELECT coalesce(json_agg(t ORDER BY t::text), '[]'::json) AS data FROM ${q(r.table_schema)}.${q(r.table_name)} t`,
+      );
+      rows[`${r.table_schema}.${r.table_name}`] = data;
+    }
+    return JSON.stringify({ rels, columns, rows });
+  }
+
+  const count = async (conn: DbConnectionConfig, table: string) =>
+    (await sql(conn, `SELECT count(*)::int AS n FROM ${q(table)}`))[0].n;
 
   it('initializes an empty database from a plain SQL dump', async () => {
     const conn = await freshDatabase();
     const result = await setup(conn, writeDump('ok.sql', FIXTURE));
     expect(result.status).toBe('initialized');
-    expect(await sql(conn, 'SELECT count(*)::int AS n FROM fixture_items')).toEqual([{ n: 2 }]);
+    expect(await count(conn, 'fixture_items')).toBe(2);
   });
 
   it('initializes an empty database from a custom-format dump via pg_restore', async () => {
@@ -121,22 +169,28 @@ describeIt('db:setup against real PostgreSQL', () => {
     const target = await freshDatabase();
     const result = await setup(target, { path: dumpPath, format: 'custom' });
     expect(result.status).toBe('initialized');
-    expect(await sql(target, 'SELECT count(*)::int AS n FROM fixture_items')).toEqual([{ n: 2 }]);
+    expect(await count(target, 'fixture_items')).toBe(2);
   });
 
   it.each([
-    ['one table', 'CREATE TABLE "NotificationActions" (id int); INSERT INTO "NotificationActions" VALUES (42);'],
-    ['several tables', 'CREATE TABLE a (id int); CREATE TABLE b (id int); INSERT INTO a VALUES (1);'],
-    ['a different, older schema', 'CREATE TABLE fixture_items (id int, legacy text); INSERT INTO fixture_items VALUES (7, \'keep\');'],
-    ['a table outside public', 'CREATE SCHEMA legacy; CREATE TABLE legacy.t (id int); INSERT INTO legacy.t VALUES (1);'],
-  ])('leaves a database with %s completely untouched', async (_label, existing) => {
+    ['one application table', 'CREATE TABLE "NotificationActions" (id int); INSERT INTO "NotificationActions" VALUES (42);'],
+    ['multiple application tables', "CREATE TABLE a (id int); CREATE TABLE b (id int); INSERT INTO a VALUES (1); INSERT INTO b VALUES (2);"],
+    [
+      'a partially initialized schema (migrations + one of several tables)',
+      `CREATE TABLE migrations (id SERIAL PRIMARY KEY, "timestamp" bigint NOT NULL, name varchar NOT NULL);
+       INSERT INTO migrations ("timestamp", name) VALUES (1700000000000, 'Fixture1700000000000');
+       CREATE TABLE fixture_items (id int PRIMARY KEY, label text NOT NULL);`,
+    ],
+    ['an outdated schema', "CREATE TABLE fixture_items (id int, legacy text); INSERT INTO fixture_items VALUES (7, 'keep');"],
+    ['tables only in another non-system schema', 'CREATE SCHEMA legacy; CREATE TABLE legacy.t (id int); INSERT INTO legacy.t VALUES (1);'],
+  ])('skips and leaves tables, columns and records untouched: %s', async (_label, existing) => {
     const conn = await freshDatabase();
     await sql(conn, existing);
-    const before = JSON.stringify(await relations(conn));
+    const before = await snapshot(conn);
     const logs: string[] = [];
     const result = await setup(conn, writeDump('should-not-run.sql', FIXTURE), logs);
     expect(result.status).toBe('skipped');
-    expect(JSON.stringify(await relations(conn))).toBe(before);
+    expect(await snapshot(conn)).toBe(before);
     expect(logs.join('\n')).toContain('No database changes have been made.');
   });
 
@@ -149,14 +203,15 @@ describeIt('db:setup against real PostgreSQL', () => {
     await expect(setup(conn, writeDump('fixed.sql', FIXTURE))).resolves.toMatchObject({ status: 'initialized' });
   });
 
-  it('is idempotent across repeated runs', async () => {
+  it('skips on later runs without modifying data added after initialization', async () => {
     const conn = await freshDatabase();
     const dump = writeDump('repeat.sql', FIXTURE);
     expect((await setup(conn, dump)).status).toBe('initialized');
     await sql(conn, "INSERT INTO fixture_items VALUES (3, 'added by the app')");
+    const before = await snapshot(conn);
     expect((await setup(conn, dump)).status).toBe('skipped');
     expect((await setup(conn, dump)).status).toBe('skipped');
-    expect(await sql(conn, 'SELECT count(*)::int AS n FROM fixture_items')).toEqual([{ n: 3 }]);
+    expect(await snapshot(conn)).toBe(before);
   });
 
   it('restores only once when runs race, using a real advisory lock', async () => {
@@ -166,7 +221,7 @@ describeIt('db:setup against real PostgreSQL', () => {
     const results = await Promise.all([setup(conn, dump), setup(conn, dump), setup(conn, dump)]);
     expect(results.filter((r) => r.status === 'initialized')).toHaveLength(1);
     expect(results.filter((r) => r.status === 'skipped')).toHaveLength(2);
-    expect(await sql(conn, 'SELECT count(*)::int AS n FROM fixture_items')).toEqual([{ n: 2 }]);
+    expect(await count(conn, 'fixture_items')).toBe(2);
     // Lock released afterwards.
     expect(await sql(conn, "SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory'")).toEqual([{ n: 0 }]);
   });
