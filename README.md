@@ -98,6 +98,8 @@ To initialize from scratch, point `POSTGRES_DATABASE` at a **new empty database*
 
 > The product dump is maintained separately and is **not yet committed**. Until it is added, `npm run db:setup` on an empty database fails with a "Database dump not found" error and changes nothing.
 
+**Testing a dump.** Follow [docs/db-setup-testing.md](docs/db-setup-testing.md) to try a dump end to end against a throwaway PostgreSQL, and report the results.
+
 **Producing or replacing the dump.** No code change is needed. Put the new file in `database/init/` under one of the expected names and remove the old one: if more than one candidate exists, `db:setup` refuses to guess. Recommended commands:
 
 ```bash
