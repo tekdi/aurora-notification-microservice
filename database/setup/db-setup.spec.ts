@@ -61,25 +61,25 @@ class FakeClient implements DbClient {
     if (this.ended) throw new Error('client already ended');
     const s = this.server;
     s.executed.push(sql);
-    if (sql === 'SELECT 1') return { rows: [{}] as T[] };
-    if (sql.includes('FROM pg_catalog.pg_class')) return { rows: [...s.relations] as T[] };
+    if (sql === 'SELECT 1') return { rows: [{}] as unknown as T[] };
+    if (sql.includes('FROM pg_catalog.pg_class')) return { rows: [...s.relations] as unknown as T[] };
     if (sql.includes('pg_try_advisory_lock')) {
       const key = String(params[0]);
       const holder = s.locks.get(key);
       if (holder === undefined || holder === this.id) {
         s.locks.set(key, this.id);
-        return { rows: [{ locked: true }] as T[] };
+        return { rows: [{ locked: true }] as unknown as T[] };
       }
-      return { rows: [{ locked: false }] as T[] };
+      return { rows: [{ locked: false }] as unknown as T[] };
     }
     if (sql.includes('pg_advisory_unlock')) {
       const key = String(params[0]);
       if (s.locks.get(key) === this.id) s.locks.delete(key);
-      return { rows: [{}] as T[] };
+      return { rows: [{}] as unknown as T[] };
     }
-    if (sql.includes('to_regclass')) return { rows: [{ exists: s.migrationRows !== null }] as T[] };
+    if (sql.includes('to_regclass')) return { rows: [{ exists: s.migrationRows !== null }] as unknown as T[] };
     if (sql.startsWith('SELECT name FROM')) {
-      return { rows: (s.migrationRows || []).map((name) => ({ name })) as T[] };
+      return { rows: (s.migrationRows || []).map((name) => ({ name })) as unknown as T[] };
     }
     throw new Error(`FakeClient: unexpected SQL: ${sql}`);
   }
@@ -171,7 +171,7 @@ function expectUntouched(h: Harness, before: string): void {
 
 describe('db:setup', () => {
   describe('1. environment validation', () => {
-    const valid = {
+    const valid: NodeJS.ProcessEnv = {
       POSTGRES_HOST: 'localhost',
       POSTGRES_PORT: '5432',
       POSTGRES_DATABASE: 'notification',

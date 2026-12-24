@@ -4,7 +4,6 @@ import {
     ArgumentsHost,
     HttpException,
     HttpStatus,
-    UnauthorizedException,
 } from '@nestjs/common';
 import { QueryFailedError } from 'typeorm';
 import { Response, Request } from 'express';
@@ -27,18 +26,19 @@ export class AllExceptionsFilter implements ExceptionFilter {
         const authHeader = request.headers.
             authorization;
 
-        if (!authHeader?.startsWith('Bearer ')) {
-            throw new UnauthorizedException("Invalid or missing token");
+        // The token is only used to log who made the request. Service-to-service
+        // calls (e.g. user service OTP and password reset) send no token, so a
+        // missing or unreadable token must not hide the real error.
+        // Never throw from inside an exception filter: nothing catches it and the process exits.
+        let userId = 'anonymous';
+        if (authHeader?.startsWith('Bearer ')) {
+            try {
+                const decoded: any = jwtDecode(authHeader.split(' ')[1]);
+                if (decoded?.sub) userId = decoded.sub;
+            } catch {
+                // keep 'anonymous'
+            }
         }
-
-        const token = authHeader.split(' ')[1]; // Extract JWT token
-        const decoded: any = jwtDecode(token); // Decode token
-
-        if (!decoded?.sub) {
-            throw new UnauthorizedException("Token missing user identifier (sub)");
-        }
-
-        const userId = decoded.sub;
 
         const status =
             exception instanceof HttpException ? exception.getStatus() : 500;

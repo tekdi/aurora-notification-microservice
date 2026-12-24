@@ -1,0 +1,3846 @@
+{
+  "info": {
+    "_postman_id": "5bf3ac40-f8f9-52b2-a3c9-7f81484ce755",
+    "name": "Aurora Notification Service",
+    "description": "# Aurora Notification Service\n\nSends notifications on four channels (email, SMS, push, in-app) from templates identified by (`context`, `key`), and keeps a per-user in-app inbox.\n\n## Main concepts and tables\n- **Template** = `NotificationActions` (one row per `context` + `key`, `actionId` serial) + `NotificationActionTemplates` (one row per channel: `email`, `push`, `sms`; an `inApp` type is read by the in-app code but cannot be created through the API).\n- **Send** (`/notification/send`): looks up the template, checks that every `{placeholder}` has a replacement (keys include the braces), then either sends right away through the channel adapter (`isQueue: false`) or stores `NotificationQueue` rows and publishes them to RabbitMQ (`isQueue: true`). A consumer in the same service sends them.\n- **Providers:** email via notifme-sdk/SMTP (`EMAIL_*`); SMS via `SMS_PROVIDER` = `AWSSNS` (default) | `TWILIO` | `MSG91`; push via Firebase (`FIREBASE_*`, `FCM_URL`); WhatsApp (raw only) via Gupshup.\n- **In-app inbox:** `notificationInApp` (+ `notificationLogs`).\n- **Role permission:** `RolePermission` table for a permission middleware that is currently disabled.\n\n## Run locally\n1. PostgreSQL database (must already exist), then `cp .env.example .env` and fill `POSTGRES_*` and `RABBITMQ_URL`.\n2. `npm run db:setup`: restores the init dump (schema, migrations table, 7 seeded templates) from `database/init/init-db.{sql,dump,tar}` or `DB_SETUP_DUMP_PATH`.\n3. A RabbitMQ broker is required: the service does not start without one (`rabbitmq:3-alpine` is enough).\n4. `npm run start` (or `npx nest build && node dist/main`). The service listens on **port 4000**, **no global prefix** (the `notification/v1` prefix in `main.ts` is commented out). Swagger UI: `http://localhost:4000/api/swagger-docs`.\nProviders are optional at startup. Without them, sending on that channel fails or is skipped.\n\n## Headers and auth\n- `Content-Type: application/json` on requests with a body.\n- `Authorization: Bearer <JWT>` is set at collection level. The service **does not verify** the token: it only decodes it and uses `sub` as `createdBy`/`updatedBy` on templates. Always send it anyway. The exception filter answers **401 for any error** when the header is missing or not `Bearer`, which hides the real error. The default `accessToken` is an unsigned demo token with `sub = 11111111-1111-4111-8111-111111111111`.\n- There is no tenant header and no authorisation check on any route.\n\nIn deployed environments requests normally go through the API gateway (shiksha-middleware / interface service), which validates the token and adds the gateway prefix. **This collection calls the service directly.**\n\n## Responses\nMost routes reply with `{id, ver, ts, params: {resmsgid, status, error, errmsg}, responseCode, result}`. Errors put the message in `params.errmsg`. Exceptions are noted per request (`/queue/:id`, `/notification/send-bulk`, `/notification/sendTopicNotification`, `/notification/send-raw` errors).\n\n## Variables\n| Variable | Default | Use |\n|---|---|---|\n| `notificationBaseUrl` | `http://localhost:4000` | Service base URL (no prefix) |\n| `accessToken` | demo unsigned JWT | Bearer token (`sub` = `userId`). If you select the shared *Aurora Local* environment and its `accessToken` is empty, a collection pre-request script falls back to the demo token |\n| `userId` | `11111111-1111-4111-8111-111111111111` | Acting user (the token's `sub`) |\n| `recipientUserId` | `22222222-2222-4222-8222-222222222222` | Recipient of in-app notifications |\n| `templateContext` | `POSTMAN` | Context of the throw-away template |\n| `templateKey` | set per run | Key of the throw-away template |\n| `actionId` | set by *Create template* | Template id |\n| `sendContext` / `sendKey` | `USER` / `OnPasswordReset` | Seeded email template used by the send examples |\n| `inAppNotificationId` | set by *Create in-app notification* | In-app notification id |\n| `queueId` | set by *Create queue item* | Queue row id |\n| `rolePermissionId` | placeholder UUID | Permission id for update/delete |\n| `runProviderRequests` | `false` | Set to `true` to run the `[needs …]` requests |\n| `runBrokenRequests` | `false` | Set to `true` to run requests known to hang |\n\n\nRun the collection top to bottom: each folder creates what it needs and the template folder cleans up after itself.\n\nKnown security issues are tracked separately and are not listed in this collection.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{accessToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// If an environment overrides accessToken/userId with empty values, fall back to the demo defaults.",
+          "if (!pm.variables.get('accessToken')) { pm.variables.set('accessToken', pm.collectionVariables.get('demoAccessToken')); }",
+          "if (!pm.variables.get('userId')) { pm.variables.set('userId', '11111111-1111-4111-8111-111111111111'); }"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "notificationBaseUrl",
+      "value": "http://localhost:4000",
+      "type": "string"
+    },
+    {
+      "key": "accessToken",
+      "value": "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJ1c2VyX3JvbGVzIjoiYWRtaW4ifQ.unsigned",
+      "type": "string"
+    },
+    {
+      "key": "demoAccessToken",
+      "value": "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJ1c2VyX3JvbGVzIjoiYWRtaW4ifQ.unsigned",
+      "type": "string"
+    },
+    {
+      "key": "userId",
+      "value": "11111111-1111-4111-8111-111111111111",
+      "type": "string"
+    },
+    {
+      "key": "recipientUserId",
+      "value": "22222222-2222-4222-8222-222222222222",
+      "type": "string"
+    },
+    {
+      "key": "templateContext",
+      "value": "POSTMAN",
+      "type": "string"
+    },
+    {
+      "key": "templateKey",
+      "value": "PostmanReminder",
+      "type": "string"
+    },
+    {
+      "key": "actionId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sendContext",
+      "value": "USER",
+      "type": "string"
+    },
+    {
+      "key": "sendKey",
+      "value": "OnPasswordReset",
+      "type": "string"
+    },
+    {
+      "key": "inAppNotificationId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "queueId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "rolePermissionId",
+      "value": "33333333-3333-4333-8333-333333333333",
+      "type": "string"
+    },
+    {
+      "key": "runProviderRequests",
+      "value": "false",
+      "type": "string"
+    },
+    {
+      "key": "runBrokenRequests",
+      "value": "false",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "description": "Root route of the app controller.",
+      "item": [
+        {
+          "id": "041193b5-a603-57bf-9753-1cfdf6090b72",
+          "name": "Health check (Hello World)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Body is Hello World!', function () { pm.expect(pm.response.text()).to.eql('Hello World!'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": []
+            },
+            "description": "Returns the plain text `Hello World!`. Use it to check that the service is up. No headers needed.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": []
+                },
+                "description": "Returns the plain text `Hello World!`. Use it to check that the service is up. No headers needed.",
+                "auth": {
+                  "type": "noauth"
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "text",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "text/html; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "12"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"c-Lve95gjOVATpfV8EL5X4nxwjKHE\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "Hello World!"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Notification Templates",
+      "description": "`NotificationEventsController`, `/notification-templates`. A template is an **action** (`NotificationActions`: `actionId`, `context`, `key`, `title`, `status`, `replacementTags`) plus one row per channel in `NotificationActionTemplates` (`type` = `email` | `push` | `sms`; `subject`, `body`, `image`, `link`, `language` = `en`). Senders refer to a template by (`context`, `key`), which is unique.\n\nThis folder creates its own throw-away template and deletes it at the end. `npm run db:setup` also seeds 7 templates (`OTP/SEND_OTP`, `OTP/Reset_OTP`, `OTP/SendOtpOnMail`, `USER/OnPasswordReset`, `USER/OnForgotPasswordReset`, `USER/onLearnerCreated`, `USER/onFacilitatorCreated`) that the user service uses.",
+      "item": [
+        {
+          "id": "b87305b7-cf57-5a12-88cf-3d5eb07ce6bb",
+          "name": "Create template",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('templateKey', 'PostmanReminder_' + Date.now());"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 201', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "const json = pm.response.json();",
+                  "pm.test('Returns actionId', function () { pm.expect(json.result.actionId).to.be.a('number'); });",
+                  "pm.collectionVariables.set('actionId', json.result.actionId);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates"
+              ]
+            },
+            "description": "Creates a notification **action** (a row in `NotificationActions`, identified by `actionId`) plus one **channel template** per channel you send (rows in `NotificationActionTemplates`, `language` is always `en`).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection). The token is only decoded, never verified; its `sub` claim is stored as `createdBy`/`updatedBy`.\n\n**Body**\n- `context` (string, required) and `key` (string, required): together they identify the template. Senders refer to the template by this pair.\n- `title` (string, required).\n- `status` (required): `published` or `unpublished`. Copied to every channel template.\n- `replacementTags` (optional, non-empty array of `{name, description}`): documentation only. Sending does not read it; it checks the placeholders actually present in subject/body.\n- `email` `{subject, body}`, `push` `{subject, body, image?, link?}`, `sms` `{subject?, body?}`: each optional; a channel template is created only for the channels present.\n\n**Business rules**\n- (`context`, `key`) must be unique: a second create returns 400 `Template already exist`.\n- Placeholders are written as `{name}` (word characters only) in subject and body.\n- There is **no `inApp` channel** in this API: the DTO has no such field, so in-app templates cannot be created here (see the In-App folder).\n- The response returns the action only (`actionId`), not the channel templates. Use *List templates* to see them.\n\n**Errors:** 400 validation errors; 401 if the `Authorization` header is missing or not `Bearer` (the exception filter turns *every* error into 401 when the header is missing, so always send it).\n\nThe pre-request script sets a unique `templateKey` per run so the collection can be re-run.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"context\": \"{{templateContext}}\",\n  \"key\": \"{{templateKey}}\",\n  \"title\": \"Session reminder\",\n  \"status\": \"published\",\n  \"replacementTags\": [\n    {\n      \"name\": \"{learnerName}\",\n      \"description\": \"Learner display name\"\n    },\n    {\n      \"name\": \"{sessionTitle}\",\n      \"description\": \"Session title\"\n    }\n  ],\n  \"email\": {\n    \"subject\": \"Reminder: {sessionTitle}\",\n    \"body\": \"<p>Hello {learnerName},</p><p>Your session {sessionTitle} starts soon.</p>\"\n  },\n  \"push\": {\n    \"subject\": \"Session reminder\",\n    \"body\": \"{sessionTitle} starts soon\",\n    \"image\": \"https://example.com/banner.png\",\n    \"link\": \"https://example.com/sessions\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "201 Created (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates"
+                  ]
+                },
+                "description": "Creates a notification **action** (a row in `NotificationActions`, identified by `actionId`) plus one **channel template** per channel you send (rows in `NotificationActionTemplates`, `language` is always `en`).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection). The token is only decoded, never verified; its `sub` claim is stored as `createdBy`/`updatedBy`.\n\n**Body**\n- `context` (string, required) and `key` (string, required): together they identify the template. Senders refer to the template by this pair.\n- `title` (string, required).\n- `status` (required): `published` or `unpublished`. Copied to every channel template.\n- `replacementTags` (optional, non-empty array of `{name, description}`): documentation only. Sending does not read it; it checks the placeholders actually present in subject/body.\n- `email` `{subject, body}`, `push` `{subject, body, image?, link?}`, `sms` `{subject?, body?}`: each optional; a channel template is created only for the channels present.\n\n**Business rules**\n- (`context`, `key`) must be unique: a second create returns 400 `Template already exist`.\n- Placeholders are written as `{name}` (word characters only) in subject and body.\n- There is **no `inApp` channel** in this API: the DTO has no such field, so in-app templates cannot be created here (see the In-App folder).\n- The response returns the action only (`actionId`), not the channel templates. Use *List templates* to see them.\n\n**Errors:** 400 validation errors; 401 if the `Authorization` header is missing or not `Bearer` (the exception filter turns *every* error into 401 when the header is missing, so always send it).\n\nThe pre-request script sets a unique `templateKey` per run so the collection can be re-run.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"context\": \"POSTMAN\",\n  \"key\": \"PostmanReminder_1797849893444\",\n  \"title\": \"Session reminder\",\n  \"status\": \"published\",\n  \"replacementTags\": [\n    {\n      \"name\": \"{learnerName}\",\n      \"description\": \"Learner display name\"\n    },\n    {\n      \"name\": \"{sessionTitle}\",\n      \"description\": \"Session title\"\n    }\n  ],\n  \"email\": {\n    \"subject\": \"Reminder: {sessionTitle}\",\n    \"body\": \"<p>Hello {learnerName},</p><p>Your session {sessionTitle} starts soon.</p>\"\n  },\n  \"push\": {\n    \"subject\": \"Session reminder\",\n    \"body\": \"{sessionTitle} starts soon\",\n    \"image\": \"https://example.com/banner.png\",\n    \"link\": \"https://example.com/sessions\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "656"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"290-Y8H7whSMBSY8tF0ijB9vhtXZ5kg\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.create\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.474Z\",\n  \"params\": {\n    \"resmsgid\": \"c651a1cc-b0b0-428f-8822-32a8b4d87efb\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"Created\",\n  \"result\": {\n    \"title\": \"Session reminder\",\n    \"key\": \"PostmanReminder_1797849893444\",\n    \"status\": \"published\",\n    \"context\": \"POSTMAN\",\n    \"replacementTags\": [\n      {\n        \"name\": \"{learnerName}\",\n        \"description\": \"Learner display name\"\n      },\n      {\n        \"name\": \"{sessionTitle}\",\n        \"description\": \"Session title\"\n      }\n    ],\n    \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"actionId\": 12,\n    \"createdOn\": \"2026-12-21T10:44:53.468Z\",\n    \"updatedOn\": \"2026-12-21T10:44:53.468Z\"\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "18371685-8c7c-550b-a917-45308a556d38",
+          "name": "Create template without Authorization (401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 401', function () {",
+                  "    pm.response.to.have.status(401);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates"
+              ]
+            },
+            "description": "Shows what happens without a token. The action is attempted with `createdBy = null`, the database rejects it (NOT NULL), and the exception filter answers **401 `Invalid or missing token`** because the header is missing.\n\nNote: the filter answers 401 for any error when the header is missing, even plain validation errors. In deployed environments the gateway adds the token.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"context\": \"{{templateContext}}\",\n  \"key\": \"{{templateKey}}_noauth\",\n  \"title\": \"No auth\",\n  \"status\": \"published\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [
+            {
+              "name": "401 Unauthorized (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates"
+                  ]
+                },
+                "description": "Shows what happens without a token. The action is attempted with `createdBy = null`, the database rejects it (NOT NULL), and the exception filter answers **401 `Invalid or missing token`** because the header is missing.\n\nNote: the filter answers 401 for any error when the header is missing, even plain validation errors. In deployed environments the gateway adds the token.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"context\": \"POSTMAN\",\n  \"key\": \"PostmanReminder_1797849893444_noauth\",\n  \"title\": \"No auth\",\n  \"status\": \"published\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "auth": {
+                  "type": "noauth"
+                }
+              },
+              "status": "Unauthorized",
+              "code": 401,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "243"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"f3-DBP1n1lhx3VAz8y9DKa8UAqEpLI\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.create\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.498Z\",\n  \"params\": {\n    \"resmsgid\": \"e28a1e66-f347-4d3c-a5fb-012a75af480e\",\n    \"status\": \"failed\",\n    \"errmsg\": \"Invalid or missing token\",\n    \"error\": \"Unauthorized\"\n  },\n  \"responseCode\": \"401\",\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "id": "b6f8bdec-38e3-5e49-96a6-01ff51ff3247",
+          "name": "Create template with existing context+key (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 400', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});",
+                  "pm.test('Duplicate message', function () { pm.expect(pm.response.json().params.errmsg).to.eql('Template already exist'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates"
+              ]
+            },
+            "description": "Business rule: (`context`, `key`) is unique. Re-using the pair just created returns **400 `Template already exist`**. Same headers and body as *Create template*.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"context\": \"{{templateContext}}\",\n  \"key\": \"{{templateKey}}\",\n  \"title\": \"Duplicate\",\n  \"status\": \"published\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates"
+                  ]
+                },
+                "description": "Business rule: (`context`, `key`) is unique. Re-using the pair just created returns **400 `Template already exist`**. Same headers and body as *Create template*.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"context\": \"POSTMAN\",\n  \"key\": \"PostmanReminder_1797849893444\",\n  \"title\": \"Duplicate\",\n  \"status\": \"published\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "240"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"f0-SGz5aBqj287AKucpTjq7zzakiGA\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.create\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.525Z\",\n  \"params\": {\n    \"resmsgid\": \"6224004e-d796-4f6f-84a4-091b2539a9a8\",\n    \"status\": \"failed\",\n    \"errmsg\": \"Template already exist\",\n    \"error\": \"Bad request\"\n  },\n  \"responseCode\": \"400\",\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "id": "a3263fe5-9222-53b5-848f-3ae02e4a5f4d",
+          "name": "List templates by context and key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "const json = pm.response.json();",
+                  "pm.test('One template with email and push', function () {",
+                  "    pm.expect(json.result.length).to.eql(1);",
+                  "    pm.expect(json.result[0].templates).to.have.property('email');",
+                  "    pm.expect(json.result[0].templates).to.have.property('push');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates/list",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates",
+                "list"
+              ]
+            },
+            "description": "Returns the actions matching the filter, each with its channel templates folded into `templates.{email|push|sms}` (`language`, `subject`, `body`, `createdOn`, `image`, `link`).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body:** `filters.context` (string, required); `filters.key` (string, optional). Leave `key` out to list every template of a context.\n\n**Rules:** no pagination; unpublished templates are returned too; **404 `Template not found`** when nothing matches.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filters\": {\n    \"context\": \"{{templateContext}}\",\n    \"key\": \"{{templateKey}}\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates/list",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates",
+                    "list"
+                  ]
+                },
+                "description": "Returns the actions matching the filter, each with its channel templates folded into `templates.{email|push|sms}` (`language`, `subject`, `body`, `createdOn`, `image`, `link`).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body:** `filters.context` (string, required); `filters.key` (string, optional). Leave `key` out to list every template of a context.\n\n**Rules:** no pagination; unpublished templates are returned too; **404 `Template not found`** when nothing matches.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"filters\": {\n    \"context\": \"POSTMAN\",\n    \"key\": \"PostmanReminder_1797849893444\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "1084"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"43c-tTVhcDfi7zFIXvjSRvW/G3c5I6g\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.list\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.550Z\",\n  \"params\": {\n    \"resmsgid\": \"817d72c5-2ee6-42e9-b167-d0eba059da5a\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": [\n    {\n      \"actionId\": 12,\n      \"title\": \"Session reminder\",\n      \"createdOn\": \"2026-12-21T10:44:53.468Z\",\n      \"updatedOn\": \"2026-12-21T10:44:53.468Z\",\n      \"key\": \"PostmanReminder_1797849893444\",\n      \"status\": \"published\",\n      \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n      \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n      \"context\": \"POSTMAN\",\n      \"replacementTags\": [\n        {\n          \"name\": \"{learnerName}\",\n          \"description\": \"Learner display name\"\n        },\n        {\n          \"name\": \"{sessionTitle}\",\n          \"description\": \"Session title\"\n        }\n      ],\n      \"templates\": {\n        \"email\": {\n          \"language\": \"en\",\n          \"subject\": \"Reminder: {sessionTitle}\",\n          \"body\": \"<p>Hello {learnerName},</p><p>Your session {sessionTitle} starts soon.</p>\",\n          \"createdOn\": \"2026-12-21T10:44:53.470Z\",\n          \"image\": null,\n          \"link\": null\n        },\n        \"push\": {\n          \"language\": \"en\",\n          \"subject\": \"Session reminder\",\n          \"body\": \"{sessionTitle} starts soon\",\n          \"createdOn\": \"2026-12-21T10:44:53.472Z\",\n          \"image\": \"https://example.com/banner.png\",\n          \"link\": \"https://example.com/sessions\"\n        }\n      }\n    }\n  ]\n}"
+            }
+          ]
+        },
+        {
+          "id": "f5979979-5a49-5655-ad89-c8b69b0bd4c9",
+          "name": "Update template",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Returns id', function () { pm.expect(pm.response.json().result.id).to.eql(Number(pm.collectionVariables.get('actionId'))); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates",
+                "{{actionId}}"
+              ]
+            },
+            "description": "Updates an action and its channel templates. Path parameter: `actionId` (number).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (all optional):** `title`, `key`, `status` (`published`|`unpublished`), `replacementTags`, `email`, `push`, `sms` (same shapes as create; their fields are optional here).\n\n**Rules**\n- 400 `Template not exist` when `actionId` is unknown (400, not 404).\n- `key`: if given, it must not already exist in the same context, **including the template's own current key**. Re-sending the unchanged key fails with 400 (see next request). `context` cannot be changed.\n- A channel block updates that channel's template if one exists; otherwise it creates one and then both `subject` and `body` are required (400 otherwise).\n- `status` is also copied to every channel template of the action. That loop is not awaited, so the response can come back before those rows are saved.\n- Response: `{\"id\": actionId}`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Session reminder (updated)\",\n  \"status\": \"unpublished\",\n  \"sms\": {\n    \"subject\": \"Session reminder\",\n    \"body\": \"Hi {learnerName}, {sessionTitle} starts soon.\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "PATCH",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates",
+                    "{{actionId}}"
+                  ]
+                },
+                "description": "Updates an action and its channel templates. Path parameter: `actionId` (number).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (all optional):** `title`, `key`, `status` (`published`|`unpublished`), `replacementTags`, `email`, `push`, `sms` (same shapes as create; their fields are optional here).\n\n**Rules**\n- 400 `Template not exist` when `actionId` is unknown (400, not 404).\n- `key`: if given, it must not already exist in the same context, **including the template's own current key**. Re-sending the unchanged key fails with 400 (see next request). `context` cannot be changed.\n- A channel block updates that channel's template if one exists; otherwise it creates one and then both `subject` and `body` are required (400 otherwise).\n- `status` is also copied to every channel template of the action. That loop is not awaited, so the response can come back before those rows are saved.\n- Response: `{\"id\": actionId}`.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"title\": \"Session reminder (updated)\",\n  \"status\": \"unpublished\",\n  \"sms\": {\n    \"subject\": \"Session reminder\",\n    \"body\": \"Hi {learnerName}, {sessionTitle} starts soon.\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "221"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"dd-FV0H7H3D+8bG56DKvQnamMe7lgM\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.update\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.577Z\",\n  \"params\": {\n    \"resmsgid\": \"42932140-d0f4-44fc-9850-f4c84d061a7f\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"id\": 12\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "a34d3e5c-df5c-5cb2-94e0-bd165149ce6b",
+          "name": "Update template with a key that already exists (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 400', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates",
+                "{{actionId}}"
+              ]
+            },
+            "description": "Business rule: a new `key` must be unique within the template's context. The check also matches the template itself, so sending its current key returns **400 `Key already exist for this context. Please enter another key`**.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"key\": \"{{templateKey}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "PATCH",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates",
+                    "{{actionId}}"
+                  ]
+                },
+                "description": "Business rule: a new `key` must be unique within the template's context. The check also matches the template itself, so sending its current key returns **400 `Key already exist for this context. Please enter another key`**.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"key\": \"PostmanReminder_1797849893444\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "275"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"113-+6+sG7Uvi6HUFKFiCXi4m2LgL8Q\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.get\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.600Z\",\n  \"params\": {\n    \"resmsgid\": \"2a61aba4-6d27-41f4-af6e-0a6454f4eeae\",\n    \"status\": \"failed\",\n    \"errmsg\": \"Key already exist for this context. Please enter another key\",\n    \"error\": \"Bad request\"\n  },\n  \"responseCode\": \"400\",\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "id": "8597f542-401b-5b23-bc6a-325adfec8aa3",
+          "name": "Delete template",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates",
+                "{{actionId}}"
+              ]
+            },
+            "description": "Hard-deletes the action. Path parameter: `actionId` (number). **Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Known issue:** the channel templates (`NotificationActionTemplates`) are not deleted. There is no foreign key in the database, so those rows stay behind as orphans.\n\n404 `Template with ID … not found` when the action does not exist. Response: `{\"id\": actionId}`."
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates",
+                    "{{actionId}}"
+                  ]
+                },
+                "description": "Hard-deletes the action. Path parameter: `actionId` (number). **Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Known issue:** the channel templates (`NotificationActionTemplates`) are not deleted. There is no foreign key in the database, so those rows stay behind as orphans.\n\n404 `Template with ID … not found` when the action does not exist. Response: `{\"id\": actionId}`."
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "221"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"dd-sv4ZaucrHyZ1Mp9XsGLFKH4efCE\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.delete\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.620Z\",\n  \"params\": {\n    \"resmsgid\": \"c8effe74-60f7-4be3-8566-fd9c710d0f87\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"id\": 12\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "cc24df6f-4ff9-51d4-aa13-317200771017",
+          "name": "Delete template again (404)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 404', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification-templates",
+                "{{actionId}}"
+              ]
+            },
+            "description": "Deleting the same `actionId` again returns **404**."
+          },
+          "response": [
+            {
+              "name": "404 Not Found (local run)",
+              "originalRequest": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification-templates/{{actionId}}",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification-templates",
+                    "{{actionId}}"
+                  ]
+                },
+                "description": "Deleting the same `actionId` again returns **404**."
+              },
+              "status": "Not Found",
+              "code": 404,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "242"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"f2-rdR8q+L1WruPt0Nr3nbPxaFm45w\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.template.delete\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.639Z\",\n  \"params\": {\n    \"resmsgid\": \"94e33321-a3b1-41fd-9e58-394ca701e357\",\n    \"status\": \"failed\",\n    \"errmsg\": \"No template id found: 12\",\n    \"error\": \"Bad request\"\n  },\n  \"responseCode\": \"404\",\n  \"result\": {}\n}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Send Notifications",
+      "description": "`NotificationController`, `/notification`. `/send` renders a stored template for each channel; `/send-raw` and `/send-bulk` send content you supply; `/sendTopicNotification` posts to an FCM topic.\n\nOnly the queue path and the error cases run locally. Requests marked `[needs …]` need real providers and are skipped unless the collection variable `runProviderRequests` is `true`.",
+      "item": [
+        {
+          "id": "0b954f75-86d6-5810-97ab-1eb498f3ad41",
+          "name": "Send templated email via queue (isQueue=true)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Email queued', function () { pm.expect(pm.response.json().result.email.data[0].message).to.eql('Notification saved in queue successfully'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send"
+              ]
+            },
+            "description": "Sends a notification built from a stored template (`context` + `key`). This example uses the `USER / OnPasswordReset` email template seeded by `npm run db:setup` and the queue path, so the API call works locally without an email provider.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.\n\n**What happens with `isQueue: true`:** the row is saved (status `false`), published to RabbitMQ, and the consumer calls the email adapter. **Known issue:** the email adapter never throws, so the consumer marks the queue row `status = true` (sent) even when delivery failed, for example when no SMTP server is configured. Actually delivering the email needs `EMAIL_*` settings.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isQueue\": true,\n  \"context\": \"{{sendContext}}\",\n  \"key\": \"{{sendKey}}\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\",\n    \"{programName}\": \"Demo Programme\"\n  },\n  \"email\": {\n    \"receipients\": [\n      \"learner.one@example.com\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send"
+                  ]
+                },
+                "description": "Sends a notification built from a stored template (`context` + `key`). This example uses the `USER / OnPasswordReset` email template seeded by `npm run db:setup` and the queue path, so the API call works locally without an email provider.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.\n\n**What happens with `isQueue: true`:** the row is saved (status `false`), published to RabbitMQ, and the consumer calls the email adapter. **Known issue:** the email adapter never throws, so the consumer marks the queue row `status = true` (sent) even when delivery failed, for example when no SMTP server is configured. Actually delivering the email needs `EMAIL_*` settings.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"isQueue\": true,\n  \"context\": \"USER\",\n  \"key\": \"OnPasswordReset\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\",\n    \"{programName}\": \"Demo Programme\"\n  },\n  \"email\": {\n    \"receipients\": [\n      \"learner.one@example.com\"\n    ]\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "314"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"13a-78YJXGJYr+sTa5XdEl9wK7UtfJI\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.660Z\",\n  \"params\": {\n    \"resmsgid\": \"4978bc7b-3001-4cf1-8447-7a3c52da89c6\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"email\": {\n      \"data\": [\n        {\n          \"status\": 200,\n          \"message\": \"Notification saved in queue successfully\"\n        }\n      ],\n      \"errors\": []\n    }\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "eccf1f98-1b06-5247-b264-6c59c6eecee1",
+          "name": "Send with a missing replacement (channel error)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Error reported for email channel', function () { pm.expect(pm.response.json().result.email.errors[0].code).to.eql(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send"
+              ]
+            },
+            "description": "Business rule: every placeholder in the template must be in `replacements` (keys with braces). Here `{programName}` is missing. The HTTP status is still **200**, and the failure is reported in `result.email.errors` with `code: 400`. Nothing is queued or sent.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isQueue\": true,\n  \"context\": \"{{sendContext}}\",\n  \"key\": \"{{sendKey}}\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\"\n  },\n  \"email\": {\n    \"receipients\": [\n      \"learner.one@example.com\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send"
+                  ]
+                },
+                "description": "Business rule: every placeholder in the template must be in `replacements` (keys with braces). Here `{programName}` is missing. The HTTP status is still **200**, and the failure is reported in `result.email.errors` with `code: 400`. Nothing is queued or sent.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"isQueue\": true,\n  \"context\": \"USER\",\n  \"key\": \"OnPasswordReset\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\"\n  },\n  \"email\": {\n    \"receipients\": [\n      \"learner.one@example.com\"\n    ]\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "322"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"142-8FvqIBNH4deI8yvD6i8FEh4uubc\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.680Z\",\n  \"params\": {\n    \"resmsgid\": \"94fa7c2d-23cd-42e8-8527-10c70b41943d\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"email\": {\n      \"data\": [],\n      \"errors\": [\n        {\n          \"error\": \"Missing replacements for placeholders: {programName}\",\n          \"code\": 400\n        }\n      ]\n    }\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "84f1126a-5845-568c-8175-90a32f381538",
+          "name": "Send without any channel (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 400', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send"
+              ]
+            },
+            "description": "At least one of `email`, `sms`, `push` or `inApp` is required. Otherwise the controller returns **400 `At least one of email, push, sms, or inApp is required.`**",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isQueue\": false,\n  \"context\": \"{{sendContext}}\",\n  \"key\": \"{{sendKey}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send"
+                  ]
+                },
+                "description": "At least one of `email`, `sms`, `push` or `inApp` is required. Otherwise the controller returns **400 `At least one of email, push, sms, or inApp is required.`**",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"isQueue\": false,\n  \"context\": \"USER\",\n  \"key\": \"OnPasswordReset\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "275"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"113-4h0XdRQ+Ff4+uJopZ3I7EiIfz10\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.698Z\",\n  \"params\": {\n    \"resmsgid\": \"ccb61ab7-b49c-4ff3-8570-ac700eb51db6\",\n    \"status\": \"failed\",\n    \"errmsg\": \"At least one of email, push, sms, or inApp is required.\",\n    \"error\": \"Bad request\"\n  },\n  \"responseCode\": \"400\",\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "id": "d74b0a42-62f4-5ea8-8814-291d46a20c8f",
+          "name": "Send in-app channel via template (known gap)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('inApp channel reports missing config', function () { pm.expect(pm.response.json().result.inApp.errors[0].error).to.include('Template Config not found'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send"
+              ]
+            },
+            "description": "Sends an in-app notification through `/notification/send` using `inApp.receipients` (user UUIDs). The in-app adapter needs a channel template of type `inApp` for the action, and **no API can create one** (the template APIs only accept email/push/sms). So today the call returns 200 with `result.inApp.errors[0]` = `Template Config not found for this context:  inApp`.\n\nTo make it work you would have to insert a `NotificationActionTemplates` row with `type = 'inApp'` and `status = 'published'` directly in the database. For raw in-app messages use *Create in-app notification* in the In-App folder.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isQueue\": false,\n  \"context\": \"{{sendContext}}\",\n  \"key\": \"{{sendKey}}\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\",\n    \"{programName}\": \"Demo Programme\"\n  },\n  \"inApp\": {\n    \"receipients\": [\n      \"{{recipientUserId}}\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send"
+                  ]
+                },
+                "description": "Sends an in-app notification through `/notification/send` using `inApp.receipients` (user UUIDs). The in-app adapter needs a channel template of type `inApp` for the action, and **no API can create one** (the template APIs only accept email/push/sms). So today the call returns 200 with `result.inApp.errors[0]` = `Template Config not found for this context:  inApp`.\n\nTo make it work you would have to insert a `NotificationActionTemplates` row with `type = 'inApp'` and `status = 'published'` directly in the database. For raw in-app messages use *Create in-app notification* in the In-App folder.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"isQueue\": false,\n  \"context\": \"USER\",\n  \"key\": \"OnPasswordReset\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\",\n    \"{programName}\": \"Demo Programme\"\n  },\n  \"inApp\": {\n    \"receipients\": [\n      \"22222222-2222-4222-8222-222222222222\"\n    ]\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "320"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"140-5p4XSxjs7ktYSknNH7I5I7rqhK0\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.716Z\",\n  \"params\": {\n    \"resmsgid\": \"76c34211-20a3-45df-8f4f-fedde2315656\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"inApp\": {\n      \"data\": [],\n      \"errors\": [\n        {\n          \"error\": \"Template Config not found for this context:  inApp\",\n          \"code\": 400\n        }\n      ]\n    }\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "d200818b-8a76-5a7b-b48d-2a9ccebefacc",
+          "name": "[needs email provider] Send templated email directly (isQueue=false)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs an external provider: skipped unless runProviderRequests = true",
+                  "if (pm.variables.get('runProviderRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send"
+              ]
+            },
+            "description": "Same as the queued send, but `isQueue: false` calls the email adapter (notifme-sdk over SMTP, `EMAIL_TYPE/HOST/PORT/USER/PASS/FROM`) right away. A successful recipient goes to `result.email.data` with `status: 200`; failures go to `result.email.errors`.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isQueue\": false,\n  \"context\": \"{{sendContext}}\",\n  \"key\": \"{{sendKey}}\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\",\n    \"{programName}\": \"Demo Programme\"\n  },\n  \"email\": {\n    \"receipients\": [\n      \"learner.one@example.com\"\n    ],\n    \"cc\": [\n      \"coordinator@example.com\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run, no provider configured)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send"
+                  ]
+                },
+                "description": "Same as the queued send, but `isQueue: false` calls the email adapter (notifme-sdk over SMTP, `EMAIL_TYPE/HOST/PORT/USER/PASS/FROM`) right away. A successful recipient goes to `result.email.data` with `status: 200`; failures go to `result.email.errors`.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"isQueue\": false,\n  \"context\": \"USER\",\n  \"key\": \"OnPasswordReset\",\n  \"replacements\": {\n    \"{username}\": \"demo.user\",\n    \"{programName}\": \"Demo Programme\"\n  },\n  \"email\": {\n    \"receipients\": [\n      \"learner.one@example.com\"\n    ],\n    \"cc\": [\n      \"coordinator@example.com\"\n    ]\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "337"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"151-+dnbW5HujJVGSFJTX1QZ3EHZNLg\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:45:13 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:45:13.381Z\",\n  \"params\": {\n    \"resmsgid\": \"c08728a4-96bc-40e2-bc52-4f1c5a921554\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"email\": {\n      \"data\": [],\n      \"errors\": [\n        {\n          \"recipient\": \"learner.one@example.com\",\n          \"error\": \"Email not sent: undefined\",\n          \"code\": \"error\"\n        }\n      ]\n    }\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "ba14189a-529a-59c0-87ad-2f551be2fdd8",
+          "name": "[needs SMS provider] Send templated SMS directly",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs an external provider: skipped unless runProviderRequests = true",
+                  "if (pm.variables.get('runProviderRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send"
+              ]
+            },
+            "description": "Sends the seeded `OTP / SEND_OTP` SMS template (placeholders `{OTP}`, `{otpExpiry}`). The provider is chosen by `SMS_PROVIDER`: `AWSSNS` (default; `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SNS_SENDER_ID`), `TWILIO` (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `SMS_FROM`) or `MSG91` (`MSG91_URL`, `MSG91_AUTH_KEY`, `MSG91_DEFAULT_TEMPLATE_ID`). Any other value stops the service at startup.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isQueue\": false,\n  \"context\": \"OTP\",\n  \"key\": \"SEND_OTP\",\n  \"replacements\": {\n    \"{OTP}\": \"123456\",\n    \"{otpExpiry}\": \"10\"\n  },\n  \"sms\": {\n    \"receipients\": [\n      \"9999999999\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run, no provider configured)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send"
+                  ]
+                },
+                "description": "Sends the seeded `OTP / SEND_OTP` SMS template (placeholders `{OTP}`, `{otpExpiry}`). The provider is chosen by `SMS_PROVIDER`: `AWSSNS` (default; `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SNS_SENDER_ID`), `TWILIO` (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `SMS_FROM`) or `MSG91` (`MSG91_URL`, `MSG91_AUTH_KEY`, `MSG91_DEFAULT_TEMPLATE_ID`). Any other value stops the service at startup.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"isQueue\": false,\n  \"context\": \"OTP\",\n  \"key\": \"SEND_OTP\",\n  \"replacements\": {\n    \"{OTP}\": \"123456\",\n    \"{otpExpiry}\": \"10\"\n  },\n  \"sms\": {\n    \"receipients\": [\n      \"9999999999\"\n    ]\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "313"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"139-yh1XxkC4u8ezywqsAS228uvxXe8\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:45:13 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:45:13.422Z\",\n  \"params\": {\n    \"resmsgid\": \"7f251dab-ccf0-4faf-9494-758541246bf7\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"sms\": {\n      \"data\": [],\n      \"errors\": [\n        {\n          \"recipient\": \"9999999999\",\n          \"error\": \"SMS not sent: {}\",\n          \"code\": \"error\"\n        }\n      ]\n    }\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "5b174b36-1fa6-5e68-b294-8a64bc3d2ec8",
+          "name": "[needs Firebase] Send templated push notification",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs an external provider: skipped unless runProviderRequests = true",
+                  "if (pm.variables.get('runProviderRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send"
+              ]
+            },
+            "description": "Sends a push notification through Firebase Cloud Messaging to device tokens in `push.receipients`. The template must have a `push` channel (subject, body, optional image/link). Put the context/key of such a template in the body: the seeded templates have no push channel.\n\nThe push adapter needs `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` and `FCM_URL`. **Known issue:** without them, the adapter logs a warning and returns an empty list, so the response shows neither data nor errors for `push` (silent no-op).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isQueue\": false,\n  \"context\": \"{{templateContext}}\",\n  \"key\": \"<key-of-a-template-with-push>\",\n  \"replacements\": {\n    \"{learnerName}\": \"Demo Learner\",\n    \"{sessionTitle}\": \"Orientation\"\n  },\n  \"push\": {\n    \"receipients\": [\n      \"<fcm-device-token>\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run, no provider configured)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send"
+                  ]
+                },
+                "description": "Sends a push notification through Firebase Cloud Messaging to device tokens in `push.receipients`. The template must have a `push` channel (subject, body, optional image/link). Put the context/key of such a template in the body: the seeded templates have no push channel.\n\nThe push adapter needs `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` and `FCM_URL`. **Known issue:** without them, the adapter logs a warning and returns an empty list, so the response shows neither data nor errors for `push` (silent no-op).\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (NotificationDto)**\n- `isQueue` (boolean, required): `false` sends right away through the channel adapter. `true` stores one row per recipient in `NotificationQueue`, publishes it to RabbitMQ (`notification.exchange`, routing key `notification.route`, queue `notification.queue`), and a consumer in this same service sends it later.\n- `context`, `key` (strings, required): the template to use. 400 `Template not found` if the pair does not exist. Unpublished templates are **not** rejected.\n- `replacements` (object, optional): keys **must include the braces**, e.g. `{\"{username}\": \"demo.user\"}`. Every placeholder in the channel's subject and body must have a key, or that channel fails with `Missing replacements for placeholders: …`.\n- Channels (at least one is required, otherwise 400): `email.receipients` (array, note the spelling) plus optional `email.cc` / `email.bcc`; `sms.receipients` (array of phone numbers); `push.receipients` (array of FCM device tokens); `inApp.receipients` (array of user UUIDs).\n\n**Response:** always HTTP 200 once the template is found. Per-channel results are in `result.<channel>.data` (successes) and `result.<channel>.errors` (failures, with `code`). Check `errors`, not the HTTP status.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"isQueue\": false,\n  \"context\": \"POSTMAN\",\n  \"key\": \"<key-of-a-template-with-push>\",\n  \"replacements\": {\n    \"{learnerName}\": \"Demo Learner\",\n    \"{sessionTitle}\": \"Orientation\"\n  },\n  \"push\": {\n    \"receipients\": [\n      \"<fcm-device-token>\"\n    ]\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "238"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"ee-x86KDgWQNPc3kHZfbl9BttpQUBI\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:45:13 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:45:13.447Z\",\n  \"params\": {\n    \"resmsgid\": \"6a50dd75-76d5-49d1-93ab-47d9dc5d6c9d\",\n    \"status\": \"failed\",\n    \"errmsg\": \"Template not found\",\n    \"error\": \"Bad request\"\n  },\n  \"responseCode\": \"400\",\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "id": "a787bb19-5c90-5253-80d9-cd2f024bfed9",
+          "name": "[needs email/SMS/WhatsApp provider] Send raw notification (no template)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs an external provider: skipped unless runProviderRequests = true",
+                  "if (pm.variables.get('runProviderRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send-raw",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send-raw"
+              ]
+            },
+            "description": "Sends content you supply directly, without a stored template. **Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (RawNotificationDto, all blocks optional)**\n- `email`: `to` (array of emails, required), `subject`, `body` (HTML), optional `from` (default `DEFAULT_EMAIL_SENDER`), `cc`, `bcc`. One email per address in `to`.\n- `sms`: `to` (array of phone numbers), `body` (required unless `SMS_PROVIDER=MSG91`), optional `from` (default `DEFAULT_SMS_SENDER`); for MSG91, `templateId` (required) and `replacements` (`var1`, `var2`, …).\n- `whatsapp` (Gupshup): `to`, `templateId`, `templateParams` (array), `gupshupSource`, `gupshupApiKey`. The API key travels in the request body.\n\n**Notes:** this route has no exception filter, so errors use NestJS's default error shape instead of the `params.errmsg` wrapper. Response 200 with `result.<channel>.data/errors`, as for `/send`. If no block is sent the result is an empty object.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": {\n    \"to\": [\n      \"learner.one@example.com\"\n    ],\n    \"subject\": \"Welcome to Aurora\",\n    \"body\": \"<p>Welcome!</p>\"\n  },\n  \"sms\": {\n    \"to\": [\n      \"9999999999\"\n    ],\n    \"body\": \"Welcome to Aurora\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run, no provider configured)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send-raw",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send-raw"
+                  ]
+                },
+                "description": "Sends content you supply directly, without a stored template. **Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (RawNotificationDto, all blocks optional)**\n- `email`: `to` (array of emails, required), `subject`, `body` (HTML), optional `from` (default `DEFAULT_EMAIL_SENDER`), `cc`, `bcc`. One email per address in `to`.\n- `sms`: `to` (array of phone numbers), `body` (required unless `SMS_PROVIDER=MSG91`), optional `from` (default `DEFAULT_SMS_SENDER`); for MSG91, `templateId` (required) and `replacements` (`var1`, `var2`, …).\n- `whatsapp` (Gupshup): `to`, `templateId`, `templateParams` (array), `gupshupSource`, `gupshupApiKey`. The API key travels in the request body.\n\n**Notes:** this route has no exception filter, so errors use NestJS's default error shape instead of the `params.errmsg` wrapper. Response 200 with `result.<channel>.data/errors`, as for `/send`. If no block is sent the result is an empty object.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"email\": {\n    \"to\": [\n      \"learner.one@example.com\"\n    ],\n    \"subject\": \"Welcome to Aurora\",\n    \"body\": \"<p>Welcome!</p>\"\n  },\n  \"sms\": {\n    \"to\": [\n      \"9999999999\"\n    ],\n    \"body\": \"Welcome to Aurora\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "466"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"1d2-HLtPXihSAwXUljSMG/NTiBAFY7E\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:45:13 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:45:13.483Z\",\n  \"params\": {\n    \"resmsgid\": \"07dc889e-be63-4841-b5a8-c11511bc8a35\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"email\": {\n      \"data\": [],\n      \"errors\": [\n        {\n          \"recipient\": \"learner.one@example.com\",\n          \"error\": \"Email not sent: [\\\"Unknown email provider \\\\\\\"undefined\\\\\\\".\\\"]\",\n          \"code\": 400\n        }\n      ]\n    },\n    \"sms\": {\n      \"data\": [],\n      \"errors\": [\n        {\n          \"recipient\": \"9999999999\",\n          \"error\": \"Region is missing\",\n          \"code\": 500\n        }\n      ]\n    }\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "8fcebd27-c2a5-56f3-8c9c-dd23250b26fb",
+          "name": "[needs email provider] Send bulk email",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs an external provider: skipped unless runProviderRequests = true",
+                  "if (pm.variables.get('runProviderRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 201', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/send-bulk",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "send-bulk"
+              ]
+            },
+            "description": "Sends **one** email addressed to many recipients (one SMTP send, not one per recipient). **Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (not validated; the Swagger schema shown is wrong)**\n- `email.recipients` (array of emails, required; note the spelling differs from `/send`, which uses `receipients`). Every address must be valid.\n- `subject`, `body` (HTML): at the **top level**, not inside `email`. No template is used.\n- `context`, `key`: optional, used for the notification log.\n- `email.cc`, `email.bcc`: optional.\n\n**Response:** the raw adapter result (no `id/params/result` wrapper), HTTP 201 because the route has no `@HttpCode`: `{recipients, status: 200, result}` on success or `{recipients, status: \"error\", error}` on failure.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"context\": \"{{templateContext}}\",\n  \"key\": \"BulkAnnouncement\",\n  \"subject\": \"Programme update\",\n  \"body\": \"<p>The programme calendar has been updated.</p>\",\n  \"email\": {\n    \"recipients\": [\n      \"learner.one@example.com\",\n      \"learner.two@example.com\"\n    ],\n    \"bcc\": [\n      \"audit@example.com\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "201 Created (local run, no provider configured)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/send-bulk",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "send-bulk"
+                  ]
+                },
+                "description": "Sends **one** email addressed to many recipients (one SMTP send, not one per recipient). **Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection).\n\n**Body (not validated; the Swagger schema shown is wrong)**\n- `email.recipients` (array of emails, required; note the spelling differs from `/send`, which uses `receipients`). Every address must be valid.\n- `subject`, `body` (HTML): at the **top level**, not inside `email`. No template is used.\n- `context`, `key`: optional, used for the notification log.\n- `email.cc`, `email.bcc`: optional.\n\n**Response:** the raw adapter result (no `id/params/result` wrapper), HTTP 201 because the route has no `@HttpCode`: `{recipients, status: 200, result}` on success or `{recipients, status: \"error\", error}` on failure.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"context\": \"POSTMAN\",\n  \"key\": \"BulkAnnouncement\",\n  \"subject\": \"Programme update\",\n  \"body\": \"<p>The programme calendar has been updated.</p>\",\n  \"email\": {\n    \"recipients\": [\n      \"learner.one@example.com\",\n      \"learner.two@example.com\"\n    ],\n    \"bcc\": [\n      \"audit@example.com\"\n    ]\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "157"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"9d-cJFrDLhEkjl6DPn9ym0u7/hs8/w\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:45:13 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"recipients\": [\n    \"learner.one@example.com\",\n    \"learner.two@example.com\"\n  ],\n  \"status\": \"error\",\n  \"error\": \"Email not sent: \\\"Unknown email provider \\\\\\\"undefined\\\\\\\".\\\"\"\n}"
+            }
+          ]
+        },
+        {
+          "id": "1e88b88f-0b6b-5327-bea7-435360baa5a1",
+          "name": "[needs Firebase legacy FCM] Send topic push notification",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs an external provider: skipped unless runProviderRequests = true",
+                  "if (pm.variables.get('runProviderRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 201', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/sendTopicNotification",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "sendTopicNotification"
+              ]
+            },
+            "description": "Posts a push message to an FCM **topic** (`/topics/<topic_name>`) using the legacy FCM HTTP API (`FCM_URL`, `Authorization: key=FCM_KEY`). Google has retired that API.\n\n**Body (all required strings):** `topic_name`, `title`, `body`, `image`, `navigate_to`.\n\n**Notes:** no exception filter and no wrapper. The response is `{message, status}` (HTTP 201). When FCM is not configured the request fails inside the error handler (`e.response` is undefined) and NestJS returns 500.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"topic_name\": \"aurora-demo-topic\",\n  \"title\": \"Hello\",\n  \"body\": \"New content is available\",\n  \"image\": \"https://example.com/banner.png\",\n  \"navigate_to\": \"https://example.com/home\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "500 Internal Server Error (local run, no provider configured)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/sendTopicNotification",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "sendTopicNotification"
+                  ]
+                },
+                "description": "Posts a push message to an FCM **topic** (`/topics/<topic_name>`) using the legacy FCM HTTP API (`FCM_URL`, `Authorization: key=FCM_KEY`). Google has retired that API.\n\n**Body (all required strings):** `topic_name`, `title`, `body`, `image`, `navigate_to`.\n\n**Notes:** no exception filter and no wrapper. The response is `{message, status}` (HTTP 201). When FCM is not configured the request fails inside the error handler (`e.response` is undefined) and NestJS returns 500.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"topic_name\": \"aurora-demo-topic\",\n  \"title\": \"Hello\",\n  \"body\": \"New content is available\",\n  \"image\": \"https://example.com/banner.png\",\n  \"navigate_to\": \"https://example.com/home\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Internal Server Error",
+              "code": 500,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "52"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"34-rlKccw1E+/fV8niQk4oFitDfPro\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:45:13 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"statusCode\": 500,\n  \"message\": \"Internal server error\"\n}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "In-App Notifications",
+      "description": "`InAppController`, `/notification/inApp`. Stores bell-icon notifications in `notificationInApp` (per user, `isRead`, `readAt`, `expiresAt`) and logs actions in `notificationLogs`. No external provider is involved. The user id is taken from the body or query; it is **not** checked against the token.",
+      "item": [
+        {
+          "id": "16b18b5a-a0f8-5893-a2f5-f7d28b4aa8e4",
+          "name": "Create in-app notification (raw title and message)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "const json = pm.response.json();",
+                  "pm.test('Returns id and isRead=false', function () {",
+                  "    pm.expect(json.result.id).to.be.a('string');",
+                  "    pm.expect(json.result.isRead).to.eql(false);",
+                  "});",
+                  "pm.collectionVariables.set('inAppNotificationId', json.result.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp"
+              ]
+            },
+            "description": "Stores an in-app (bell-icon) notification for one user in `notificationInApp` and writes a row to `notificationLogs`. No provider needed.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection). (The token is not read by this controller.)\n\n**Body (direct shape)**\n- `userId` (UUID, required): the recipient.\n- `title`, `message` (strings): required when `key` is not given.\n- `context` + `key`: instead of raw text, render a published `inApp` template (see the next requests; not usable today).\n- `replacements` (object): placeholder values; keys can be `\"{name}\"` or `\"name\"`.\n- Optional: `link`, `metadata` (object), `tenant_code`, `org_code`, `expiresAt` (ISO date; stored only, nothing hides or deletes expired rows).\n\n**Notes**\n- The body is typed `any`, so the DTO rules are **not** enforced. A non-UUID `userId` reaches the database and returns 422 `invalid input syntax for type uuid`.\n- HTTP 200 (not 201). `result` is the stored row; `result.id` is the notification id.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{recipientUserId}}\",\n  \"title\": \"Welcome to Aurora\",\n  \"message\": \"Your programme starts on Monday.\",\n  \"link\": \"https://example.com/home\",\n  \"metadata\": {\n    \"source\": \"postman\"\n  },\n  \"tenant_code\": \"demo-tenant\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp"
+                  ]
+                },
+                "description": "Stores an in-app (bell-icon) notification for one user in `notificationInApp` and writes a row to `notificationLogs`. No provider needed.\n\n**Headers:** `Content-Type: application/json`; `Authorization: Bearer {{accessToken}}` (inherited from the collection). (The token is not read by this controller.)\n\n**Body (direct shape)**\n- `userId` (UUID, required): the recipient.\n- `title`, `message` (strings): required when `key` is not given.\n- `context` + `key`: instead of raw text, render a published `inApp` template (see the next requests; not usable today).\n- `replacements` (object): placeholder values; keys can be `\"{name}\"` or `\"name\"`.\n- Optional: `link`, `metadata` (object), `tenant_code`, `org_code`, `expiresAt` (ISO date; stored only, nothing hides or deletes expired rows).\n\n**Notes**\n- The body is typed `any`, so the DTO rules are **not** enforced. A non-UUID `userId` reaches the database and returns 422 `invalid input syntax for type uuid`.\n- HTTP 200 (not 201). `result` is the stored row; `result.id` is the notification id.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"title\": \"Welcome to Aurora\",\n  \"message\": \"Your programme starts on Monday.\",\n  \"link\": \"https://example.com/home\",\n  \"metadata\": {\n    \"source\": \"postman\"\n  },\n  \"tenant_code\": \"demo-tenant\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "607"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"25f-+dL09Gg04igh29ueuMiwC6H8hDE\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.790Z\",\n  \"params\": {\n    \"resmsgid\": \"02eea9f0-b932-4767-b23a-59d9c7f7d4ae\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"userId\": \"22222222-2222-4222-8222-222222222222\",\n    \"tenant_code\": \"demo-tenant\",\n    \"title\": \"Welcome to Aurora\",\n    \"message\": \"Your programme starts on Monday.\",\n    \"link\": \"https://example.com/home\",\n    \"metadata\": {\n      \"source\": \"postman\"\n    },\n    \"isRead\": false,\n    \"expiresAt\": null,\n    \"id\": \"a868bba0-edae-48ed-9625-1e721cd0e226\",\n    \"org_code\": null,\n    \"context\": null,\n    \"actionKey\": null,\n    \"readAt\": null,\n    \"createdAt\": \"2026-12-21T10:44:53.780Z\"\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "1698d552-db2c-549a-85d2-aca461122d9d",
+          "name": "Create a second in-app notification",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp"
+              ]
+            },
+            "description": "A second unread notification for the same user, so that *Mark all as read* below has something to update.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{recipientUserId}}\",\n  \"title\": \"New session scheduled\",\n  \"message\": \"A new session was added to your calendar.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp"
+                  ]
+                },
+                "description": "A second unread notification for the same user, so that *Mark all as read* below has something to update.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"title\": \"New session scheduled\",\n  \"message\": \"A new session was added to your calendar.\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "573"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"23d-17jb+P1Fh8GBUFxgIBbSfhVoOH8\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.808Z\",\n  \"params\": {\n    \"resmsgid\": \"04244a6b-11f0-49f0-9577-56e22a4cd45d\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"userId\": \"22222222-2222-4222-8222-222222222222\",\n    \"title\": \"New session scheduled\",\n    \"message\": \"A new session was added to your calendar.\",\n    \"isRead\": false,\n    \"expiresAt\": null,\n    \"id\": \"f1fc02b3-661b-44f6-b206-38ef9a0a8915\",\n    \"tenant_code\": null,\n    \"org_code\": null,\n    \"context\": null,\n    \"actionKey\": null,\n    \"link\": null,\n    \"metadata\": null,\n    \"readAt\": null,\n    \"createdAt\": \"2026-12-21T10:44:53.805Z\"\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "e3f69fad-d623-5ab6-b30a-260507d146f9",
+          "name": "Create in-app notification from a template key (known gap)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 400', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp"
+              ]
+            },
+            "description": "Template mode: send `context` + `key` (+ `replacements`) instead of `title`/`message`. The service looks for a **published** action and a **published** channel template of type `inApp` for it. If `context` is left out, the `key` must be unique among published actions.\n\n**Known gap:** no API can create an `inApp` channel template, so this returns **400 `In-app template not found or not published for resolved action`** unless such a row is inserted directly in `NotificationActionTemplates`.\n\nThe *bulk* shape `{ context, key, replacements, inApp: { receipients: [userId, …] } }` goes through the same template lookup, so it fails the same way. Its `title`/`message` are not passed on.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{recipientUserId}}\",\n  \"context\": \"{{sendContext}}\",\n  \"key\": \"{{sendKey}}\",\n  \"replacements\": {\n    \"username\": \"demo.user\",\n    \"programName\": \"Demo Programme\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp"
+                  ]
+                },
+                "description": "Template mode: send `context` + `key` (+ `replacements`) instead of `title`/`message`. The service looks for a **published** action and a **published** channel template of type `inApp` for it. If `context` is left out, the `key` must be unique among published actions.\n\n**Known gap:** no API can create an `inApp` channel template, so this returns **400 `In-app template not found or not published for resolved action`** unless such a row is inserted directly in `NotificationActionTemplates`.\n\nThe *bulk* shape `{ context, key, replacements, inApp: { receipients: [userId, …] } }` goes through the same template lookup, so it fails the same way. Its `title`/`message` are not passed on.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"context\": \"USER\",\n  \"key\": \"OnPasswordReset\",\n  \"replacements\": {\n    \"username\": \"demo.user\",\n    \"programName\": \"Demo Programme\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "282"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"11a-2GFwoTKH4Vzakt8Hq/7Q7HNI3vg\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.825Z\",\n  \"params\": {\n    \"resmsgid\": \"6fbf5fe0-d86e-4f38-a3cd-818231013f46\",\n    \"status\": \"failed\",\n    \"errmsg\": \"In-app template not found or not published for resolved action\",\n    \"error\": \"Bad request\"\n  },\n  \"responseCode\": \"400\",\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "id": "545e2e35-69f2-5916-aeca-7bfafe173658",
+          "name": "List in-app notifications for a user",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Two unread', function () { pm.expect(pm.response.json().result.count).to.eql(2); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp?userId={{recipientUserId}}&status=unread&limit=10&offset=0",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp"
+              ],
+              "query": [
+                {
+                  "key": "userId",
+                  "value": "{{recipientUserId}}",
+                  "description": "Recipient user UUID (required)"
+                },
+                {
+                  "key": "status",
+                  "value": "unread",
+                  "description": "all | unread | read"
+                },
+                {
+                  "key": "limit",
+                  "value": "10",
+                  "description": "Page size; 0 = count only"
+                },
+                {
+                  "key": "offset",
+                  "value": "0",
+                  "description": "0-based offset"
+                }
+              ]
+            },
+            "description": "Lists a user's notifications, newest first. Rows are returned as stored (not re-rendered).\n\n**Query**\n- `userId` (UUID, required).\n- `status`: `all` (default) | `unread` | `read`.\n- `limit` (default 20). `limit=0` returns only `{count}` (see next request).\n- `offset` (0-based, default 0) or `page` (1-based). `page` is used only when `offset` is 0 and `page` > 1.\n\nResponse `result`: `{data, count, offset, limit}`, where `count` is the total for the filter. Expired rows (`expiresAt` in the past) are still returned."
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp?userId={{recipientUserId}}&status=unread&limit=10&offset=0",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp"
+                  ],
+                  "query": [
+                    {
+                      "key": "userId",
+                      "value": "{{recipientUserId}}",
+                      "description": "Recipient user UUID (required)"
+                    },
+                    {
+                      "key": "status",
+                      "value": "unread",
+                      "description": "all | unread | read"
+                    },
+                    {
+                      "key": "limit",
+                      "value": "10",
+                      "description": "Page size; 0 = count only"
+                    },
+                    {
+                      "key": "offset",
+                      "value": "0",
+                      "description": "0-based offset"
+                    }
+                  ]
+                },
+                "description": "Lists a user's notifications, newest first. Rows are returned as stored (not re-rendered).\n\n**Query**\n- `userId` (UUID, required).\n- `status`: `all` (default) | `unread` | `read`.\n- `limit` (default 20). `limit=0` returns only `{count}` (see next request).\n- `offset` (0-based, default 0) or `page` (1-based). `page` is used only when `offset` is 0 and `page` > 1.\n\nResponse `result`: `{data, count, offset, limit}`, where `count` is the total for the filter. Expired rows (`expiresAt` in the past) are still returned."
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "1010"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"3f2-sTf4x9/WEq/12j7F3nVhih19b2k\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.845Z\",\n  \"params\": {\n    \"resmsgid\": \"b1ef916c-00ce-4e2f-bd3a-f200e2b3bdec\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"data\": [\n      {\n        \"id\": \"f1fc02b3-661b-44f6-b206-38ef9a0a8915\",\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"tenant_code\": null,\n        \"org_code\": null,\n        \"context\": null,\n        \"actionKey\": null,\n        \"title\": \"New session scheduled\",\n        \"message\": \"A new session was added to your calendar.\",\n        \"link\": null,\n        \"metadata\": null,\n        \"isRead\": false,\n        \"createdAt\": \"2026-12-21T10:44:53.805Z\",\n        \"readAt\": null,\n        \"expiresAt\": null\n      },\n      {\n        \"id\": \"a868bba0-edae-48ed-9625-1e721cd0e226\",\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"tenant_code\": \"demo-tenant\",\n        \"org_code\": null,\n        \"context\": null,\n        \"actionKey\": null,\n        \"title\": \"Welcome to Aurora\",\n        \"message\": \"Your programme starts on Monday.\",\n        \"link\": \"https://example.com/home\",\n        \"metadata\": {\n          \"source\": \"postman\"\n        },\n        \"isRead\": false,\n        \"createdAt\": \"2026-12-21T10:44:53.780Z\",\n        \"readAt\": null,\n        \"expiresAt\": null\n      }\n    ],\n    \"count\": 2,\n    \"offset\": 0,\n    \"limit\": 10\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "e02e6b3d-a1ee-5310-859f-e346f301eec1",
+          "name": "Unread count (limit=0)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Has count', function () { pm.expect(pm.response.json().result).to.have.property('count'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp?userId={{recipientUserId}}&status=unread&limit=0",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp"
+              ],
+              "query": [
+                {
+                  "key": "userId",
+                  "value": "{{recipientUserId}}"
+                },
+                {
+                  "key": "status",
+                  "value": "unread"
+                },
+                {
+                  "key": "limit",
+                  "value": "0"
+                }
+              ]
+            },
+            "description": "With `limit=0` the service returns only `{count}`: typically the unread badge count (`status=unread`)."
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp?userId={{recipientUserId}}&status=unread&limit=0",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp"
+                  ],
+                  "query": [
+                    {
+                      "key": "userId",
+                      "value": "{{recipientUserId}}"
+                    },
+                    {
+                      "key": "status",
+                      "value": "unread"
+                    },
+                    {
+                      "key": "limit",
+                      "value": "0"
+                    }
+                  ]
+                },
+                "description": "With `limit=0` the service returns only `{count}`: typically the unread badge count (`status=unread`)."
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "225"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"e1-NorJ3MlAMVThDAbC712Lizh1Vrw\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.862Z\",\n  \"params\": {\n    \"resmsgid\": \"eead3ed6-32d1-4e6b-a0d2-6c8155511e4f\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"count\": 2\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "85df50a0-a540-5147-b177-6419fbe21860",
+          "name": "Mark one notification as read",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('One row updated', function () { pm.expect(pm.response.json().result.updated).to.eql(1); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp/mark-read",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp",
+                "mark-read"
+              ]
+            },
+            "description": "Marks one notification as read (`isRead = true`, `readAt = now`) and writes a log row.\n\n**Body:** `notificationId` (UUID), **or** `userId` + `markAll: true`. Sending both returns 400. There is no owner check: any caller can mark any notification as read.\n\n**404 `Notification not found or already read`** if the id does not exist or is already read (see next request).\n\nNote: `routeConfig.js` (interface-service routes) lists `/notification/inApp/:id/mark-read`, but the service only has `PATCH /notification/inApp/mark-read` with the id in the body.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"notificationId\": \"{{inAppNotificationId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "PATCH",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp/mark-read",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp",
+                    "mark-read"
+                  ]
+                },
+                "description": "Marks one notification as read (`isRead = true`, `readAt = now`) and writes a log row.\n\n**Body:** `notificationId` (UUID), **or** `userId` + `markAll: true`. Sending both returns 400. There is no owner check: any caller can mark any notification as read.\n\n**404 `Notification not found or already read`** if the id does not exist or is already read (see next request).\n\nNote: `routeConfig.js` (interface-service routes) lists `/notification/inApp/:id/mark-read`, but the service only has `PATCH /notification/inApp/mark-read` with the id in the body.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"notificationId\": \"a868bba0-edae-48ed-9625-1e721cd0e226\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "267"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"10b-Dc8gJwtdzfE1I4FAvAai6Br3z/A\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.880Z\",\n  \"params\": {\n    \"resmsgid\": \"2092d833-914e-4e38-b04c-5771b38f06a9\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"updated\": 1,\n    \"message\": \"Notification marked as read\"\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "f478852c-4831-5a4d-999a-148a87504c85",
+          "name": "Mark the same notification again (404)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 404', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp/mark-read",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp",
+                "mark-read"
+              ]
+            },
+            "description": "A notification that is already read cannot be marked again: **404 `Notification not found or already read`**.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"notificationId\": \"{{inAppNotificationId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "404 Not Found (local run)",
+              "originalRequest": {
+                "method": "PATCH",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp/mark-read",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp",
+                    "mark-read"
+                  ]
+                },
+                "description": "A notification that is already read cannot be marked again: **404 `Notification not found or already read`**.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"notificationId\": \"a868bba0-edae-48ed-9625-1e721cd0e226\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Not Found",
+              "code": 404,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "258"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"102-F44kPcClxBstxMxTn7YQW4CuJ1g\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.896Z\",\n  \"params\": {\n    \"resmsgid\": \"bb98fcf0-ee1a-46e0-88f1-0de3875cf31c\",\n    \"status\": \"failed\",\n    \"errmsg\": \"Notification not found or already read\",\n    \"error\": \"Bad request\"\n  },\n  \"responseCode\": \"404\",\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "id": "79186026-2d10-5381-b07d-583e6ddff9bd",
+          "name": "Mark all notifications as read for a user",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Updated the remaining unread', function () { pm.expect(pm.response.json().result.updated).to.eql(1); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/notification/inApp/mark-read",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "notification",
+                "inApp",
+                "mark-read"
+              ]
+            },
+            "description": "Marks every unread notification of `userId` as read. `userId` is required when `markAll` is true. Returns `{updated: <rows>}`. 0 is a valid answer.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{recipientUserId}}\",\n  \"markAll\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "PATCH",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/notification/inApp/mark-read",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "notification",
+                    "inApp",
+                    "mark-read"
+                  ]
+                },
+                "description": "Marks every unread notification of `userId` as read. `userId` is required when `markAll` is true. Returns `{updated: <rows>}`. 0 is a valid answer.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"markAll\": true\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "281"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"119-GUNUmldYombsJMtJ2tda+jHDxH4\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.send.notification\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.913Z\",\n  \"params\": {\n    \"resmsgid\": \"3d01bb53-c057-438a-873e-3257202e5573\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": {\n    \"updated\": 1,\n    \"message\": \"All notifications marked as read for user\"\n  }\n}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Notification Queue",
+      "description": "`NotificationQueueController`, `/queue`. Direct access to the `NotificationQueue` table that backs `isQueue: true` sends. RabbitMQ is used only by `/notification/send`; these routes only touch the table.",
+      "item": [
+        {
+          "id": "f973a233-aead-530f-8e5f-1ed71568e68a",
+          "name": "Create queue item",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 201', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "const json = pm.response.json();",
+                  "pm.collectionVariables.set('queueId', json.result.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/queue",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "queue"
+              ]
+            },
+            "description": "Inserts a row straight into `NotificationQueue`. **It does not publish to RabbitMQ**, so nothing will send it. `/notification/send` with `isQueue: true` is the path that queues and sends.\n\n**Body:** `channel`, `context`, `context_id` (number), `subject`, `body`, `recipient`, `expiry` (ISO date).\n\n**Known issue:** the body parameter is untyped, so the DTO is **not** applied. Any value is accepted (e.g. `channel: \"fax\"`, or an empty body). Swagger suggests `channel` must be `email|sms|push`.\n\nResponse 201 with the stored row; `result.id` is the queue id.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"channel\": \"sms\",\n  \"context\": \"{{templateContext}}\",\n  \"subject\": \"Session reminder\",\n  \"body\": \"Your session starts soon.\",\n  \"recipient\": \"9999999999\",\n  \"expiry\": \"2030-01-01T00:00:00Z\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "201 Created (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/queue",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "queue"
+                  ]
+                },
+                "description": "Inserts a row straight into `NotificationQueue`. **It does not publish to RabbitMQ**, so nothing will send it. `/notification/send` with `isQueue: true` is the path that queues and sends.\n\n**Body:** `channel`, `context`, `context_id` (number), `subject`, `body`, `recipient`, `expiry` (ISO date).\n\n**Known issue:** the body parameter is untyped, so the DTO is **not** applied. Any value is accepted (e.g. `channel: \"fax\"`, or an empty body). Swagger suggests `channel` must be `email|sms|push`.\n\nResponse 201 with the stored row; `result.id` is the queue id.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"channel\": \"sms\",\n  \"context\": \"POSTMAN\",\n  \"subject\": \"Session reminder\",\n  \"body\": \"Your session starts soon.\",\n  \"recipient\": \"9999999999\",\n  \"expiry\": \"2030-01-01T00:00:00Z\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "522"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"20a-uVLyo4q+QA+5o+DBvicTPPkx1WM\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.queue.create\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.934Z\",\n  \"params\": {\n    \"resmsgid\": \"c7967668-308f-493a-84c1-7040f9b937bf\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"Created\",\n  \"result\": {\n    \"channel\": \"sms\",\n    \"context\": \"POSTMAN\",\n    \"subject\": \"Session reminder\",\n    \"body\": \"Your session starts soon.\",\n    \"recipient\": \"9999999999\",\n    \"expiry\": \"2030-01-01T00:00:00Z\",\n    \"context_id\": null,\n    \"id\": \"168dfcee-acf0-44a1-9bb1-73c43c0ca4d7\",\n    \"createdOn\": \"2026-12-21T10:44:53.932Z\",\n    \"retries\": 0,\n    \"last_attempted\": null,\n    \"status\": false\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "58955353-e9d4-5770-909c-a2c1031d0e04",
+          "name": "List queue items",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Finds the created item', function () { pm.expect(pm.response.json().result.map(r => r.id)).to.include(pm.collectionVariables.get('queueId')); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/queue/list",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "queue",
+                "list"
+              ]
+            },
+            "description": "Searches `NotificationQueue` by exact match. **Body (all validated, all effectively required):** `channel` (one of `Email`, `sms`, `push`, `web`, `whatsapp`; note `Email` is capitalised while queued rows store `email`, so queued emails can never be found), `context` (string), `status` (boolean; `false` = not yet sent).\n\n**Known issue:** a search that matches nothing is not handled correctly. Only search for rows you know exist. Here we search for the item created above.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"channel\": \"sms\",\n  \"context\": \"{{templateContext}}\",\n  \"status\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/queue/list",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "queue",
+                    "list"
+                  ]
+                },
+                "description": "Searches `NotificationQueue` by exact match. **Body (all validated, all effectively required):** `channel` (one of `Email`, `sms`, `push`, `web`, `whatsapp`; note `Email` is capitalised while queued rows store `email`, so queued emails can never be found), `context` (string), `status` (boolean; `false` = not yet sent).\n\n**Known issue:** a search that matches nothing is not handled correctly. Only search for rows you know exist. Here we search for the item created above.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"channel\": \"sms\",\n  \"context\": \"POSTMAN\",\n  \"status\": false\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "521"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"209-8hbEz8+mKA5Eelga2fGnbO9A178\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.queue.list\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.950Z\",\n  \"params\": {\n    \"resmsgid\": \"4cf1e884-d846-4310-bfb3-c6bf101fec74\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"OK\",\n  \"result\": [\n    {\n      \"id\": \"168dfcee-acf0-44a1-9bb1-73c43c0ca4d7\",\n      \"channel\": \"sms\",\n      \"context\": \"POSTMAN\",\n      \"context_id\": null,\n      \"subject\": \"Session reminder\",\n      \"body\": \"Your session starts soon.\",\n      \"recipient\": \"9999999999\",\n      \"createdOn\": \"2026-12-21T10:44:53.932Z\",\n      \"expiry\": \"2030-01-01T00:00:00.000Z\",\n      \"retries\": 0,\n      \"last_attempted\": null,\n      \"status\": false\n    }\n  ]\n}"
+            }
+          ]
+        },
+        {
+          "id": "453915e6-c8ba-53f5-90f4-14f650113a04",
+          "name": "Update queue item",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test('Status set to true', function () { pm.expect(pm.response.json().updateResult.status).to.eql(true); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/queue/{{queueId}}",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "queue",
+                "{{queueId}}"
+              ]
+            },
+            "description": "Updates a queue row (the consumer uses the same service method to record attempts). Path `id` must be a UUID (400 otherwise).\n\n**Body (optional):** `subject`, `body`, `expiry`, `retries` (int), `last_attempted`, `status` (boolean). No validation pipe is applied.\n\n**Notes:** the response is **not** wrapped: it is `{updateResult: <row>, status: 200}` with HTTP 200. Unknown id: 400 `Queue not found for ID …`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"retries\": 1,\n  \"last_attempted\": \"2026-12-21T10:00:00Z\",\n  \"status\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "PATCH",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/queue/{{queueId}}",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "queue",
+                    "{{queueId}}"
+                  ]
+                },
+                "description": "Updates a queue row (the consumer uses the same service method to record attempts). Path `id` must be a UUID (400 otherwise).\n\n**Body (optional):** `subject`, `body`, `expiry`, `retries` (int), `last_attempted`, `status` (boolean). No validation pipe is applied.\n\n**Notes:** the response is **not** wrapped: it is `{updateResult: <row>, status: 200}` with HTTP 200. Unknown id: 400 `Queue not found for ID …`.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"retries\": 1,\n  \"last_attempted\": \"2026-12-21T10:00:00Z\",\n  \"status\": true\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "363"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"16b-XDHCnW7k72fL2nkb3dOOAPHf6nk\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"updateResult\": {\n    \"id\": \"168dfcee-acf0-44a1-9bb1-73c43c0ca4d7\",\n    \"channel\": \"sms\",\n    \"context\": \"POSTMAN\",\n    \"context_id\": null,\n    \"subject\": \"Session reminder\",\n    \"body\": \"Your session starts soon.\",\n    \"recipient\": \"9999999999\",\n    \"createdOn\": \"2026-12-21T10:44:53.932Z\",\n    \"expiry\": \"2030-01-01T00:00:00.000Z\",\n    \"retries\": 1,\n    \"last_attempted\": \"2026-12-21T10:00:00.000Z\",\n    \"status\": true\n  },\n  \"status\": 200\n}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Role Permission",
+      "description": "`RolePermissionMappingController`, `/role-permission`. CRUD for the `RolePermission` table used by a permission middleware that is **disabled** (commented out in `app.module.ts`). Create and delete hang (see each request). They are skipped in runs unless `runBrokenRequests` is `true`.",
+      "item": [
+        {
+          "id": "27515af2-5d23-5fc8-bb79-47ea2a5da744",
+          "name": "Get permissions for a role and API path",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/role-permission/get",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "get"
+              ]
+            },
+            "description": "Reads rows from `RolePermission` by exact `roleTitle` and `apiPath`. **Body (not validated):** `roleTitle`, `apiPath`. Returns an array (empty on a fresh database).\n\n**Context:** this table was meant for `PermissionMiddleware`, which reads `user_roles` from the token and checks the path and method. That middleware is **commented out** in `app.module.ts`, so no route is protected by it.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"roleTitle\": \"admin\",\n  \"apiPath\": \"/notification-templates/*\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/role-permission/get",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "role-permission",
+                    "get"
+                  ]
+                },
+                "description": "Reads rows from `RolePermission` by exact `roleTitle` and `apiPath`. **Body (not validated):** `roleTitle`, `apiPath`. Returns an array (empty on a fresh database).\n\n**Context:** this table was meant for `PermissionMiddleware`, which reads `user_roles` from the token and checks the path and method. That middleware is **commented out** in `app.module.ts`, so no route is protected by it.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"roleTitle\": \"admin\",\n  \"apiPath\": \"/notification-templates/*\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "214"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"d6-W8SXAOIVpFkd5SiCljNsfOr6AKE\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:53 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.get.permission\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:53.987Z\",\n  \"params\": {\n    \"resmsgid\": \"c28e6305-e578-47c4-82f1-ddc41eb32126\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"200\",\n  \"result\": []\n}"
+            }
+          ]
+        },
+        {
+          "id": "81dbf192-c16c-5a60-afef-f1fcaaa1e23d",
+          "name": "Update permission",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/role-permission/update",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "update"
+              ]
+            },
+            "description": "Updates a permission by `rolePermissionId`. **Body (not validated):** `rolePermissionId`, `roleTitle`, `module`, `apiPath`, `requestType` (array of HTTP methods, stored as `varchar[]`).\n\nReturns the TypeORM update result: `affected: 0` when the id does not exist (still 200). If the update throws, no response is sent and the request hangs. Because create is broken (next request), there is normally nothing to update.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"rolePermissionId\": \"{{rolePermissionId}}\",\n  \"roleTitle\": \"admin\",\n  \"module\": \"notification-templates\",\n  \"apiPath\": \"/notification-templates/*\",\n  \"requestType\": [\n    \"GET\",\n    \"POST\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{notificationBaseUrl}}/role-permission/update",
+                  "host": [
+                    "{{notificationBaseUrl}}"
+                  ],
+                  "path": [
+                    "role-permission",
+                    "update"
+                  ]
+                },
+                "description": "Updates a permission by `rolePermissionId`. **Body (not validated):** `rolePermissionId`, `roleTitle`, `module`, `apiPath`, `requestType` (array of HTTP methods, stored as `varchar[]`).\n\nReturns the TypeORM update result: `affected: 0` when the id does not exist (still 200). If the update throws, no response is sent and the request hangs. Because create is broken (next request), there is normally nothing to update.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"rolePermissionId\": \"33333333-3333-4333-8333-333333333333\",\n  \"roleTitle\": \"admin\",\n  \"module\": \"notification-templates\",\n  \"apiPath\": \"/notification-templates/*\",\n  \"requestType\": [\n    \"GET\",\n    \"POST\"\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "X-Powered-By",
+                  "value": "Express"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                },
+                {
+                  "key": "Content-Length",
+                  "value": "257"
+                },
+                {
+                  "key": "ETag",
+                  "value": "W/\"101-14rC7K3QJFa59nV1RwTWZe3/x1E\""
+                },
+                {
+                  "key": "Date",
+                  "value": "Mon, 21 Dec 2026 10:44:54 GMT"
+                },
+                {
+                  "key": "Connection",
+                  "value": "keep-alive"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"id\": \"api.update.permission\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:44:54.003Z\",\n  \"params\": {\n    \"resmsgid\": \"c6fdfcda-f648-44c0-831c-079210368e6d\",\n    \"status\": \"successful\",\n    \"error\": null,\n    \"errmsg\": null\n  },\n  \"responseCode\": \"200\",\n  \"result\": {\n    \"generatedMaps\": [],\n    \"raw\": [],\n    \"affected\": 0\n  }\n}"
+            }
+          ]
+        },
+        {
+          "id": "99250e9e-7523-5301-a567-6049ffd0c913",
+          "name": "Create permission (broken: hangs)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Known to hang (no response is ever sent): skipped unless runBrokenRequests = true",
+                  "if (pm.variables.get('runBrokenRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/role-permission/create",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "create"
+              ]
+            },
+            "description": "Intended: insert a `RolePermission` row. **Body:** `roleTitle`, `module`, `apiPath`, `requestType` (array of methods).\n\n**Actual behaviour (bug):** `rolePermissionId` has no database default and the code does not generate one, so the insert fails (`null value in column \"rolePermissionId\"`). The catch block builds an error object but never writes it to the response, so **the request hangs until the client times out**. Skipped in collection runs unless `runBrokenRequests = true`. There is no saved example because the service never responds (checked locally: no reply within 8 s).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"roleTitle\": \"admin\",\n  \"module\": \"notification-templates\",\n  \"apiPath\": \"/notification-templates/*\",\n  \"requestType\": [\n    \"GET\",\n    \"POST\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "id": "b7fbd63a-fdf5-5a50-bf2a-1f4d090b3d94",
+          "name": "Delete permission (broken: hangs)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Known to hang (no response is ever sent): skipped unless runBrokenRequests = true",
+                  "if (pm.variables.get('runBrokenRequests') !== 'true') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{notificationBaseUrl}}/role-permission/delete",
+              "host": [
+                "{{notificationBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "delete"
+              ]
+            },
+            "description": "Intended: delete a permission by id. **Actual behaviour (bug):** the whole JSON body is passed to `repository.delete()` as the criteria, and the result is returned instead of written to the injected `@Res()` response, so **no response is ever sent** (the request hangs). Skipped unless `runBrokenRequests = true`. There is no saved example because the service never responds (checked locally: no reply within 8 s).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"rolePermissionId\": \"{{rolePermissionId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}
