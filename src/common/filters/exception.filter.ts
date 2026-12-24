@@ -26,29 +26,19 @@ export class AllExceptionsFilter implements ExceptionFilter {
         const authHeader = request.headers.
             authorization;
 
+        // The token is only used to log who made the request. Service-to-service
+        // calls (e.g. user service OTP and password reset) send no token, so a
+        // missing or unreadable token must not hide the real error.
         // Never throw from inside an exception filter: nothing catches it and the process exits.
-        // Reply with 401 instead.
-        const unauthorized = (message: string) =>
-            response.status(HttpStatus.UNAUTHORIZED).json(
-                APIResponse.error(this.apiId, message, 'Unauthorized', HttpStatus.UNAUTHORIZED.toString()),
-            );
-
-        if (!authHeader?.startsWith('Bearer ')) {
-            return unauthorized("Invalid or missing token");
+        let userId = 'anonymous';
+        if (authHeader?.startsWith('Bearer ')) {
+            try {
+                const decoded: any = jwtDecode(authHeader.split(' ')[1]);
+                if (decoded?.sub) userId = decoded.sub;
+            } catch {
+                // keep 'anonymous'
+            }
         }
-
-        let decoded: any;
-        try {
-            decoded = jwtDecode(authHeader.split(' ')[1]); // Extract and decode JWT token
-        } catch {
-            return unauthorized("Invalid or missing token");
-        }
-
-        if (!decoded?.sub) {
-            return unauthorized("Token missing user identifier (sub)");
-        }
-
-        const userId = decoded.sub;
 
         const status =
             exception instanceof HttpException ? exception.getStatus() : 500;
